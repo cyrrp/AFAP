@@ -2,7 +2,7 @@
 
 AFAP (As Fast As Possible) caches the initialized game and mod state on the first launch so subsequent startups jump straight to the main menu in seconds.
 
-Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/StarsectorPrepatcher).
+Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/StarsectorPrepatcher) (not required to run AFAP).
 
 ## Requirements
 
