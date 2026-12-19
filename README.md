@@ -14,7 +14,7 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 
 1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher.)
 2. Run `AFAP.bat install` inside `mods\AFAP`. This adds AFAP to your `fr.vmparams` / `Miko_Simple.txt` (creating a backup first).
-3. Launch Starsector the way you normally do (for example via `fr.bat` or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an optional shortcut.
+3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an optional shortcut.
 
 The first launch loads normally while building the cache; every launch after that restores directly to the main menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
 
