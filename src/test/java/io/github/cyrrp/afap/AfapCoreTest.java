@@ -89,6 +89,17 @@ public final class AfapCoreTest {
             assert !next.equals(fingerprint) : file;
             fingerprint = next;
         }
+        Path common = Files.createDirectories(config.gameDir().resolve("saves/common"));
+        Path luna = Files.createDirectories(common.resolve("LunaSettings"));
+        Files.writeString(common.resolve("magic_achievements.json.data"), "{\"count\":1}");
+        assert fingerprint.equals(ProfileStore.fingerprint(config, FLAGS));
+        Files.writeString(luna.resolve("demo.json.data"), "{\"enabled\":true}");
+        String withLuna = ProfileStore.fingerprint(config, FLAGS);
+        assert !withLuna.equals(fingerprint);
+        Files.writeString(luna.resolve("demo.json.data"), "{\"enabled\":false}");
+        String editedLuna = ProfileStore.fingerprint(config, FLAGS);
+        assert !editedLuna.equals(withLuna);
+        fingerprint = editedLuna;
         Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[]}");
         String disabled = ProfileStore.fingerprint(config);
         Files.writeString(config.gameDir().resolve("mods/Demo Mod/asset.txt"), "ignored");

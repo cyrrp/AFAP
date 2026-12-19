@@ -33,7 +33,7 @@ The first launch loads normally while building the cache; every launch after tha
 
 ## Recovery and cache invalidation
 
-AFAP automatically detects changes to your enabled mod list, mod files, JVM flags, or Java version and rebuilds the cache on the next launch (reusing unchanged compressed textures and audio).
+AFAP automatically detects changes to your enabled mod list, mod files, LunaSettings (`saves\common\LunaSettings`), JVM flags, or Java version and rebuilds the cache on the next launch (reusing unchanged compressed textures and audio). Starsector's own launcher/gameplay settings are reloaded from Windows Preferences on every startup without rebuilding the cache.
 
 If a cached snapshot ever fails to load, AFAP automatically discards it and falls back to a normal startup. If an error happens mid-restore and the game closes, just start Starsector once more (`AFAP.bat` retries automatically) and AFAP will rebuild a fresh cache.
 

@@ -308,12 +308,35 @@ public final class ProfileStore implements AutoCloseable {
             add(digest, file.getFileName().toString());
             if (Files.exists(file)) digest.update(Files.readAllBytes(file));
         }
+        Path luna = savesDir(config, core, flags).resolve("common").resolve("LunaSettings");
+        if (Files.isDirectory(luna)) {
+            List<Path> files;
+            try (var stream = Files.walk(luna)) {
+                files = stream.filter(Files::isRegularFile).sorted().toList();
+            }
+            for (Path file : files) {
+                add(digest, "LunaSettings/" + luna.relativize(file).toString().replace('\\', '/'));
+                digest.update(Files.readAllBytes(file));
+            }
+        }
         try {
             for (var scan : scans) digest.update(scan.join());
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static Path savesDir(AfapConfig config, Path core, List<String> flags) {
+        String prefix = "-Dcom.fs.starfarer.settings.paths.saves=";
+        for (String flag : flags) {
+            String trimmed = flag.strip();
+            if (trimmed.startsWith(prefix)) {
+                String value = trimmed.substring(prefix.length()).replace("\"", "");
+                if (!value.isBlank()) return core.resolve(value).normalize();
+            }
+        }
+        return config.gameDir().resolve("saves");
     }
 
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip) {
