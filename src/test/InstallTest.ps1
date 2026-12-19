@@ -70,6 +70,20 @@ try {
             throw 'Partial installation after write failure'
         }
     } finally { $locked.Dispose() }
+    $cache = '-javaagent:fr-resource-cache-agent.jar=gameRoot=.,installRoot=..,cacheDir=..\\fr-resource-cache,flushDelaySeconds=30,maxFileSize=1048576'
+    $config = '-Djava.xml.config.file=..\\mikohime/miko_jxp.properties'
+    foreach ($agents in @("$fr", "$cache`r`n$fr")) {
+        $miko = "$root\Miko_Simple.txt"
+        $inputText = "$config`r`n$agents`r`n`"$pp`"`r`n-classpath fr.jar;../mikohime/lwjgl.jar"
+        [IO.File]::WriteAllText($miko, $inputText)
+        & $install $root -Target Miko_Simple.txt
+        & $install $root -Target Miko_Simple.txt
+        if ([IO.File]::ReadAllText($miko) -cne $inputText.Replace($fr, "$fr`r`n-javaagent:../mods/AFAP/agent/AFAPAgent.jar")) {
+            throw 'Mikohime agent chain or XML configuration changed'
+        }
+        & $uninstall $root -Target Miko_Simple.txt
+        if ([IO.File]::ReadAllText($miko) -cne $inputText) { throw 'Mikohime rollback failed' }
+    }
     Write-Host 'PASS player installer, agent order, idempotency, XML ownership and rollback'
 } finally {
     $target = (Resolve-Path $root).Path

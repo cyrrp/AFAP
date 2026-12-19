@@ -34,6 +34,7 @@ public final class AfapCoreTest {
             var config = fixture(dir);
             profiles(config);
             loaders(config);
+            futures();
             heap(config);
             System.out.println("PASS all AFAP core tests");
         } finally {
@@ -76,12 +77,14 @@ public final class AfapCoreTest {
     }
 
     private static void profiles(AfapConfig config) throws Exception {
+        Files.createDirectories(config.gameDir().resolve("mikohime/windows"));
         String fingerprint = ProfileStore.fingerprint(config, FLAGS);
         assert !fingerprint.equals(ProfileStore.fingerprint(config, FLAGS.reversed()));
         assert fingerprint.equals(ProfileStore.fingerprint(config, FLAGS));
         for (String file : List.of("mods/Demo Mod/asset.txt", "mods/Duplicate/mod_info.json", "mods/AFAP/afap.properties",
-                "starsector-core/vmparams", "starsector-core/fr.vmparams", "mods/enabled_mods.json")) {
-            Files.writeString(config.gameDir().resolve(file), " ", StandardOpenOption.APPEND);
+                "starsector-core/vmparams", "starsector-core/fr.vmparams", "mods/enabled_mods.json",
+                "Miko_Simple.txt", "mikohime/windows/OpenAL64.dll", "mikohime/miko_jxp.properties")) {
+            Files.writeString(config.gameDir().resolve(file), " ", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             String next = ProfileStore.fingerprint(config, FLAGS);
             assert !next.equals(fingerprint) : file;
             fingerprint = next;
@@ -277,6 +280,20 @@ public final class AfapCoreTest {
             method = String.class.getDeclaredMethod("substring", int.class);
             field = State.class.getDeclaredField("op");
         }
+    }
+
+    private static void futures() throws Exception {
+        var task = new FutureTask<>(() -> 42);
+        try {
+            SemanticCodecs.awaitCompletion(task, System.nanoTime());
+            throw new AssertionError("Captured a pending task");
+        } catch (IOException expected) {
+            assert expected.getCause() instanceof TimeoutException && !task.isDone();
+        }
+        Thread.startVirtualThread(task);
+        assert SemanticCodecs.awaitCompletion(task, System.nanoTime() + TimeUnit.SECONDS.toNanos(5)) == Future.State.SUCCESS;
+        assert task.resultNow() == 42;
+        System.out.println("PASS asynchronous task completion and timeout");
     }
 
     private static void heap(AfapConfig config) throws Exception {

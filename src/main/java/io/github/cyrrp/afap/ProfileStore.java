@@ -274,6 +274,8 @@ public final class ProfileStore implements AutoCloseable {
         Path cache = config.cacheDir();
         var scans = new ArrayList<ForkJoinTask<byte[]>>();
         scans.add(scan(core, 3, cache));
+        Path miko = config.gameDir().resolve("mikohime");
+        if (Files.isDirectory(miko)) scans.add(scan(miko, 1, cache));
         String enabled = Files.readString(enabledFile);
         var array = ENABLED.matcher(enabled);
         if (!array.find()) throw new IOException("Missing enabledMods");
@@ -300,7 +302,8 @@ public final class ProfileStore implements AutoCloseable {
         for (String flag : flags) add(digest, flag.strip().replace('\\', '/'));
         add(digest, enabled);
         for (Path file : List.of(config.modDir().resolve("afap.properties"),
-                config.modDir().resolve("agent/AFAPAgent.jar"), core.resolve("Miko_Simple.txt"),
+                config.modDir().resolve("agent/AFAPAgent.jar"), config.gameDir().resolve("Miko_Simple.txt"),
+                core.resolve("Miko_Simple.txt"),
                 core.resolve("vmparams"), core.resolve("fr.vmparams"))) {
             add(digest, file.getFileName().toString());
             if (Files.exists(file)) digest.update(Files.readAllBytes(file));

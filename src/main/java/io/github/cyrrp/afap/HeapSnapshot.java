@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 /**
@@ -218,6 +219,8 @@ public final class HeapSnapshot {
     }
 
     private static final class Writer {
+        // Share one wait budget across all asynchronous work reachable from the snapshot.
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         final LoaderRegistry registry;
         final IdentityHashMap<Object, Integer> ids = new IdentityHashMap<>();
         final List<Object> graph = new ArrayList<>();
@@ -314,7 +317,7 @@ public final class HeapSnapshot {
                 // A frozen enum's constants are graph objects. Its values() table does not exist yet.
                 Class<?> owner = value instanceof Enum<?> e ? e.getDeclaringClass() : type;
                 boolean raw = frozen.contains(owner) && !(value instanceof ClassLoader);
-                if (!raw && SemanticCodecs.write(out, value, registry, this::id)) return;
+                if (!raw && SemanticCodecs.write(out, value, registry, this::id, deadline)) return;
                 Slot[] slots = layouts.get(type);
                 if (slots == null) {
                     slots = layout(type);

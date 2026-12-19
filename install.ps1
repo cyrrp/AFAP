@@ -32,7 +32,7 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
     $line = [IO.Path]::GetFileName($path) -ne 'vmparams' -and $text.Contains($newline)
     $separator = if ($line) { $newline } else { ' ' }
     # Match whole arguments, keeping the original quote boundaries for edits.
-    $first = $fr = $map = $pp = $cp = $installed = $xml = $null
+    $first = $fr = $map = $pp = $cp = $installed = $xml = $xmlConfig = $null
     $active = $text -replace '^\xEF\xBB\xBF', '   '
     foreach ($token in [regex]::Matches($active, '#[^\r\n]*|(?:[^\s"#]+|"[^"\r\n]*")+')) {
         $arg = $token.Value.Replace('"', '')
@@ -40,6 +40,7 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
         if (!$first) { $first = $token }
         if ($arg -match $afapPattern) { $installed = $token }
         elseif ($arg -match '^-Djdk\.xml\.maxElementDepth=') { $xml = $token }
+        elseif ($arg -match '^-Djava\.xml\.config\.file=') { $xmlConfig = $token }
         elseif ($arg -match '^-(?:classpath|cp|-class-path)$') { $cp = $token }
         elseif ($arg -match '^-javaagent:(?:.*[/\\])?fr\.jar(?:=|$)') { $fr = $token }
         elseif ($arg -match '^-javaagent:(?:.*[/\\])?StarsectorMapTelemetryAgent\.jar(?:=|$)') { $map = $token }
@@ -71,7 +72,8 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
     if ($fr -and $next -and $fr.Index -gt $next.Index) { throw "Invalid FR agent order in $path" }
     if ($installed) { return $text }
     $tokens = @($agent)
-    if (!$xml) { $tokens += $depth }
+    # A system property would override the XML limits supplied by Mikohime.
+    if (!$xml -and !$xmlConfig) { $tokens += $depth }
     $block = $tokens -join $separator
     if ($fr) { return $text.Insert($fr.Index + $fr.Length, $separator + $block) }
     if (!$first) { throw "No JVM options found in $path" }

@@ -14,7 +14,7 @@ if (!$JdkHome) {
     foreach ($homeDir in $candidates) {
         if ($homeDir -and (Test-Path -LiteralPath "$homeDir\bin\javac.exe") -and
             (Test-Path -LiteralPath "$homeDir\release") -and
-            (Select-String '^JAVA_VERSION="2[78][.+-]' -LiteralPath "$homeDir\release")) {
+            (Select-String '^JAVA_VERSION="2[78][."+-]' -LiteralPath "$homeDir\release")) {
             $JdkHome = $homeDir
             break
         }

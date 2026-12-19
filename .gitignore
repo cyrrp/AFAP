@@ -1,6 +1,7 @@
 /agent/
 /build/
 /cache/
+/afap.log
 *.class
 .idea/
 *.iml

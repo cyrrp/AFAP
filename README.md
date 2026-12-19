@@ -13,14 +13,16 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 ## Installation
 
 1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher.)
-2. Double-click `AFAP.bat` inside `mods\AFAP` and choose **1. Install AFAP** (or run `AFAP.bat install`). This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent and sets `-Djdk.xml.maxElementDepth=256` if absent (prevents Java 28 from hitting its default XML nesting limit of 100 on large modded saves).
+2. Double-click `AFAP.bat` inside `mods\AFAP` and choose **1. Install AFAP** (or run `AFAP.bat install`). This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent. For large modded saves it sets `-Djdk.xml.maxElementDepth=256` unless the launcher already specifies a depth or an XML configuration file such as Mikohime's `miko_jxp.properties`.
 3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an installer menu and optional shortcut.
 
 The first launch loads normally while building the cache; every launch after that restores directly to the main menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
 
+**3. Launch Starsector** (`AFAP.bat launch`) prints the JVM and configuration it uses. When `Miko_Rouge.bat` is present, it uses that launcher's Java path and `Miko_Simple.txt`. Otherwise it uses the game's `jre` and `starsector-core\fr.vmparams`, looking for another Java 27+ installation if the bundled runtime is missing or too old.
+
 ### Manual agent order
 
-`AFAP.bat install` sets this automatically. If you edit your `vmparams` / `fr.vmparams` manually, Faster Rendering must come before AFAP and StarsectorPrepatcher must come last:
+`AFAP.bat install` keeps Mikohime's optional FR Resource Cache agent and its arguments before `fr.jar`. The resource cache speeds up full loads. AFAP skips that loading step on restore. Keep Faster Rendering before AFAP and StarsectorPrepatcher last.
 
 ```text
 -javaagent:fr.jar
@@ -34,6 +36,8 @@ The first launch loads normally while building the cache; every launch after tha
 AFAP automatically detects changes to your enabled mod list, mod files, JVM flags, or Java version and rebuilds the cache on the next launch (reusing unchanged compressed textures and audio).
 
 If a cached snapshot ever fails to load, AFAP automatically discards it and falls back to a normal startup. If an error happens mid-restore and the game closes, just start Starsector once more (`AFAP.bat` retries automatically) and AFAP will rebuild a fresh cache.
+
+Check `mods\AFAP\afap.log` after launch to see whether AFAP ran `CAPTURE`, `RESTORE`, or fell back to `PASS_THROUGH` (and why).
 
 ## Settings
 

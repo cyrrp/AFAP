@@ -1,8 +1,11 @@
 package io.github.cyrrp.afap;
 
 import java.io.IOException;
+import java.io.PrintStream;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.FutureTask;
@@ -21,6 +24,7 @@ public final class AfapAgent {
     private static Set<Class<?>> before;
     private static Image image;
     private static FutureTask<LoaderRegistry> classes;
+    private static PrintStream logFile;
 
     private AfapAgent() {}
 
@@ -31,7 +35,24 @@ public final class AfapAgent {
         }
     }
 
-    static void log(String message) { System.err.println("[AFAP] " + message); }
+    private static synchronized void openLog(Path modDir) {
+        try {
+            logFile = new PrintStream(Files.newOutputStream(modDir.resolve("afap.log")), true, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            logFile = null;
+        }
+    }
+
+    static synchronized void log(String message) {
+        String line = "[AFAP] " + message;
+        System.err.println(line);
+        if (logFile != null) logFile.println(line);
+    }
+
+    private static synchronized void trace(Throwable failure) {
+        failure.printStackTrace(System.err);
+        if (logFile != null) failure.printStackTrace(logFile);
+    }
 
     static Mode select(AfapConfig config, boolean published) {
         if (!config.enabled()) return Mode.PASS_THROUGH;
@@ -42,7 +63,9 @@ public final class AfapAgent {
         long start = System.nanoTime();
         try {
             var location = AfapAgent.class.getProtectionDomain().getCodeSource().getLocation();
-            var config = AfapConfig.load(Path.of(location.toURI()).getParent().getParent());
+            Path modDir = Path.of(location.toURI()).getParent().getParent();
+            openLog(modDir);
+            var config = AfapConfig.load(modDir);
             if (!config.enabled()) {
                 log("PASS_THROUGH disabled");
                 return;
@@ -156,13 +179,13 @@ public final class AfapAgent {
     static synchronized void failed(Throwable failure) {
         if (started) {
             log("runtime error, continuing gameplay: " + failure);
-            failure.printStackTrace(System.err);
+            trace(failure);
             return;
         }
         boolean restore = mode == Mode.RESTORE;
         var target = store;
         disable();
-        failure.printStackTrace(System.err);
+        trace(failure);
         if (restore) {
             try {
                 target.quarantine(fingerprint, failure.toString());

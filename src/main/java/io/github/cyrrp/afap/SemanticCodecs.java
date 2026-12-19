@@ -25,7 +25,8 @@ final class SemanticCodecs {
 
     private SemanticCodecs() {}
 
-    static boolean write(DataOutputStream out, Object value, LoaderRegistry registry, ToIntFunction<Object> id)
+    static boolean write(DataOutputStream out, Object value, LoaderRegistry registry, ToIntFunction<Object> id,
+                         long deadline)
             throws IOException, ReflectiveOperationException {
         switch (value) {
             case java.util.regex.Pattern pattern -> {
@@ -116,9 +117,10 @@ final class SemanticCodecs {
                 out.writeBoolean(pool.isShutdown());
             }
             case FutureTask<?> task -> {
+                var state = awaitCompletion(task, deadline);
                 out.writeInt(FUTURE);
-                out.writeUTF(task.state().name());
-                out.writeInt(switch (task.state()) {
+                out.writeUTF(state.name());
+                out.writeInt(switch (state) {
                     case SUCCESS -> id.applyAsInt(task.resultNow());
                     case FAILED -> id.applyAsInt(task.exceptionNow());
                     case CANCELLED -> 0;
@@ -144,6 +146,23 @@ final class SemanticCodecs {
             }
         }
         return true;
+    }
+
+    // Mod update checks can still be finishing when the loader returns.
+    static Future.State awaitCompletion(FutureTask<?> task, long deadline) throws IOException {
+        if (!task.isDone()) {
+            try {
+                task.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            } catch (ExecutionException | CancellationException done) {
+                // Failed and cancelled tasks also have a stable state to encode.
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for future", interrupted);
+            } catch (TimeoutException timeout) {
+                throw new IOException("Unfinished future", timeout);
+            }
+        }
+        return task.state();
     }
 
     static Object read(int tag, DataInputStream in, LoaderRegistry registry, Object[] graph,

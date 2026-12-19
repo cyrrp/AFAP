@@ -22,7 +22,7 @@ echo.
 echo  2. Uninstall AFAP
 echo     Removes AFAP from your launch configuration.
 echo.
-echo  3. Launch Starsector (optional shortcut via fr.vmparams)
+echo  3. Launch Starsector (Mikohime or Faster Rendering)
 echo     Normally you can just launch via fr.exe or Miko_Rouge.bat.
 echo.
 echo  0. Exit
@@ -72,24 +72,5 @@ call :run_game
 exit /b %ERRORLEVEL%
 
 :run_game
-pushd "%~dp0..\..\starsector-core" || exit /b 1
-if not exist fr.vmparams (
-    echo AFAP direct launch requires Faster Rendering and starsector-core\fr.vmparams.
-    popd
-    exit /b 1
-)
-set "JVM="
-for /d %%D in ("..\jdk-28*" "..\jdk-27*") do if not defined JVM if exist "%%~fD\bin\java.exe" set "JVM=%%~fD\bin\java.exe"
-if not defined JVM if exist "..\JDK\bin\java.exe" set "JVM=..\JDK\bin\java.exe"
-if not defined JVM if exist "..\jre\bin\java.exe" set "JVM=..\jre\bin\java.exe"
-if not defined JVM if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JVM=%JAVA_HOME%\bin\java.exe"
-if not defined JVM set "JVM=java.exe"
-"%JVM%" -DlaunchDirect=true @fr.vmparams
-set "RC=%ERRORLEVEL%"
-if "%RC%"=="79" (
-    echo AFAP restore failed. Starting once with AFAP disabled.
-    "%JVM%" -DlaunchDirect=true -Dafap.enabled=false @fr.vmparams
-    set "RC=%ERRORLEVEL%"
-)
-popd
-exit /b %RC%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0launch.ps1"
+exit /b %ERRORLEVEL%
