@@ -13,7 +13,7 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 ## Installation
 
 1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher.)
-2. Run `AFAP.bat install` inside `mods\AFAP`. This adds AFAP to your `fr.vmparams` / `Miko_Simple.txt` (creating a backup first).
+2. Run `AFAP.bat install` inside `mods\AFAP`. This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent and sets `-Djdk.xml.maxElementDepth=256` if absent (prevents Java 28 from hitting its default XML nesting limit of 100 on large modded saves).
 3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an optional shortcut.
 
 The first launch loads normally while building the cache; every launch after that restores directly to the main menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
@@ -26,6 +26,7 @@ The first launch loads normally while building the cache; every launch after tha
 -javaagent:fr.jar
 -javaagent:../mods/AFAP/agent/AFAPAgent.jar
 -javaagent:../mods/StarsectorPrepatcher/agent/StarsectorPrepatcherAgent.jar
+-Djdk.xml.maxElementDepth=256
 ```
 
 ## Recovery and cache invalidation
