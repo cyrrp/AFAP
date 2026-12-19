@@ -1,0 +1,511 @@
+package io.github.cyrrp.afap;
+
+import jdk.internal.misc.Unsafe;
+
+import java.io.*;
+import java.lang.instrument.Instrumentation;
+import java.lang.ref.*;
+import java.lang.reflect.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
+
+/**
+ * Snapshot of explicitly selected static fields at a quiescent startup boundary.
+ * IDs start at one. Each chunk has an allocation stream followed by its field stream.
+ * The footer indexes both, plus just the maps whose keys need hashing in the new VM.
+ */
+public final class HeapSnapshot {
+    private static final Unsafe U = Unsafe.getUnsafe();
+    private static final int MAGIC = 0x41464802;
+    private static final int CHUNK = 4096;
+    private static final int ARRAY = -1, HASH = -2, LINKED = -3, IDENTITY = -4, WEAK = -5, CONCURRENT = -6;
+
+    private HeapSnapshot() {}
+
+    /** The classes already running at init entry keep their process-local initializers. */
+    static Set<Class<?>> initialized(Instrumentation instrumentation) {
+        Set<Class<?>> result = new HashSet<>();
+        for (Class<?> type : instrumentation.getAllLoadedClasses()) {
+            if (!type.isArray() && !type.isHidden() && type.getClassLoader() != null
+                    && gameClass(type) && !U.shouldBeInitialized(type)) result.add(type);
+        }
+        return result;
+    }
+
+    private static boolean gameClass(Class<?> type) {
+        String name = type.getName();
+        if (name.startsWith("com.fs."))
+            return !name.startsWith("com.fs.state.") && !name.startsWith("com.fs.starfarer.launcher.C")
+                    && !name.startsWith("com.fs.starfarer.StarfarerLauncher")
+                    && !name.equals("com.fs.graphics.L") && !name.equals("com.fs.graphics.util.GLListManager");
+        if (name.startsWith("com.genir.renderer.")) return name.endsWith(".loading.ScriptStore");
+        if (name.startsWith("kotlin.") || name.startsWith("kotlinx.") || name.startsWith("io.github.cyrrp.afap.")
+                || name.startsWith("org.objectweb.asm.") || name.startsWith("com.github.luben.zstd.")) return false;
+        String loader = type.getClassLoader().getClass().getName();
+        return type.getClassLoader() instanceof java.net.URLClassLoader || loader.endsWith("JaninoClassLoader")
+                || loader.endsWith("ScriptClassLoader") || loader.endsWith("CoreLoader");
+    }
+
+    private static boolean keep(Field field) {
+        if (field.getType().isPrimitive()) return false;
+        Object value = U.getReference(U.staticFieldBase(field), U.staticFieldOffset(field));
+        return switch (value) {
+            case null -> false;
+            case Thread t -> t != Thread.currentThread();
+            case Reference<?> ref -> !(ref instanceof WeakReference && ref.get() instanceof ClassLoader);
+            case ThreadLocal<?> _, ReferenceQueue<?> _ -> true;
+            default -> value.getClass().getName().startsWith("org.lwjgl.opengl.")
+                    || value.getClass().isHidden() && LambdaCollector.lookup(value.getClass()) == null;
+        };
+    }
+
+    static void capture(ProfileStore store, Instrumentation instrumentation, Set<Class<?>> before)
+            throws IOException, ReflectiveOperationException {
+        var roots = new ArrayList<Field>();
+        var frozen = new HashSet<Class<?>>();
+        int kept = 0, reinit = 0;
+        for (Class<?> type : initialized(instrumentation)) {
+            boolean live = before.contains(type) || type.getName().startsWith("com.genir.renderer.");
+            if (live && Enum.class.isAssignableFrom(type)) continue;
+            var fields = Arrays.stream(type.getDeclaredFields()).filter(f -> Modifier.isStatic(f.getModifiers())).toList();
+            if (fields.stream().anyMatch(f -> f.getType().getName().startsWith("java.lang.invoke."))) {
+                reinit++;
+                continue;
+            }
+            if (fields.stream().anyMatch(HeapSnapshot::keep)) live = true;
+            if (!live) frozen.add(type);
+            for (Field field : fields) {
+                if (keep(field)) {
+                    kept++;
+                    continue;
+                }
+                if (live && Modifier.isFinal(field.getModifiers())
+                        && (field.getType().isPrimitive() || field.getType() == String.class)) continue;
+                roots.add(field);
+            }
+        }
+        var registry = new LoaderRegistry(ClassLoader.getSystemClassLoader());
+        var writer = new Writer(registry, frozen);
+        store.writeBlob("heap", writer.encode(roots.toArray(Field[]::new)));
+        registry.capture(store);
+        var names = frozen.stream().map(c -> c.getName().replace('.', '/')).sorted().toList();
+        store.writeBlob("frozen", String.join("\n", names).getBytes(StandardCharsets.UTF_8));
+        // There is no null/omit encoding. Any unsupported reachable object aborts publication.
+        AfapAgent.log("heap objects=" + (writer.graph.size() - 1) + " roots=" + roots.size()
+                + " frozen=" + frozen.size() + " reinit=" + reinit + " keep=" + kept + " omit=0");
+    }
+
+    static Set<String> frozen(ProfileStore store) throws IOException {
+        return Set.copyOf(new String(store.readBlob("frozen"), StandardCharsets.UTF_8).lines().toList());
+    }
+
+    static void restore(byte[] data, LoaderRegistry registry) throws IOException, ReflectiveOperationException {
+        new Reader(registry, data).restore(null);
+    }
+
+    public static void capture(ProfileStore store, LoaderRegistry registry, Field... roots)
+            throws IOException, ReflectiveOperationException {
+        var writer = new Writer(registry, Set.of());
+        store.writeBlob("heap", writer.encode(roots));
+        registry.capture(store);
+    }
+
+    public static void restore(ProfileStore store, LoaderRegistry registry, Field... roots)
+            throws IOException, ReflectiveOperationException {
+        try {
+            new Reader(registry, store.readBlob("heap")).restore(roots);
+        } catch (IndexOutOfBoundsException | IllegalArgumentException | NegativeArraySizeException e) {
+            throw new IOException("Invalid snapshot", e);
+        }
+    }
+
+    private static DataInputStream input(byte[] data, int start, int end) throws IOException {
+        if (start < 0 || start > end || end > data.length) throw new IOException("Invalid chunk bounds");
+        return new DataInputStream(new ByteArrayInputStream(data, start, end - start));
+    }
+
+    private static void exhausted(DataInputStream in) throws IOException {
+        if (in.available() != 0) throw new IOException("Unexpected trailing data");
+    }
+
+    // Offsets always come from the running VM, never the file. Compare the complete
+    // declaration, including shadowed fields and defining loaders, before allocation.
+    private record Slot(Field field, long offset, Object base, char kind) {
+        static Slot of(Field field, boolean root) throws IOException {
+            if (Modifier.isStatic(field.getModifiers()) != root) throw new IOException("Wrong scope " + field);
+            if (root) U.ensureClassInitialized(field.getDeclaringClass());
+            long offset = root ? U.staticFieldOffset(field) : U.objectFieldOffset(field);
+            if (offset < 0) throw new IOException("Invalid offset " + field);
+            Class<?> type = field.getType();
+            return new Slot(field, offset, root ? U.staticFieldBase(field) : null,
+                    type.isPrimitive() ? type.descriptorString().charAt(0) : 'L');
+        }
+
+        void describe(DataOutputStream out, LoaderRegistry registry) throws IOException {
+            out.writeInt(registry.classId(field.getDeclaringClass()));
+            out.writeUTF(field.getName());
+            out.writeInt(registry.classId(field.getType()));
+            out.writeByte(kind);
+        }
+
+        void validate(DataInputStream in, LoaderRegistry registry) throws IOException {
+            if (registry.resolveClass(in.readInt()) != field.getDeclaringClass()
+                    || !in.readUTF().equals(field.getName()) || registry.resolveClass(in.readInt()) != field.getType()
+                    || in.readByte() != kind) throw new IOException("Schema mismatch at " + field);
+        }
+
+        void write(DataOutputStream out, Object target, Writer graph) throws IOException {
+            switch (kind) {
+                case 'L' -> {
+                    // FR creates its file loader on a temporary startup thread.
+                    boolean main = field.getName().equals("mainThread") && field.getType() == Thread.class
+                            && field.getDeclaringClass().getName().equals("com.fs.util.C");
+                    out.writeInt(graph.id(main ? Thread.currentThread() : U.getReference(target, offset)));
+                }
+                case 'Z', 'B' -> out.writeByte(U.getByte(target, offset));
+                case 'S', 'C' -> out.writeShort(U.getShort(target, offset));
+                case 'I', 'F' -> out.writeInt(U.getInt(target, offset));
+                case 'J', 'D' -> out.writeLong(U.getLong(target, offset));
+                default -> throw new IOException("Unknown field " + field);
+            }
+        }
+
+        Object read(DataInputStream in, Reader graph) throws IOException {
+            return switch (kind) {
+                case 'L' -> {
+                    Object value = graph.object(in.readInt());
+                    if (value != null && !field.getType().isInstance(value))
+                        throw new IOException("Incompatible reference at " + field);
+                    yield value;
+                }
+                case 'Z', 'B' -> in.readByte();
+                case 'S', 'C' -> in.readShort();
+                case 'I', 'F' -> in.readInt();
+                case 'J', 'D' -> in.readLong();
+                default -> throw new IOException("Unknown field " + field);
+            };
+        }
+
+        void set(Object target, Object value) {
+            switch (kind) {
+                case 'L' -> U.putReference(target, offset, value);
+                case 'Z', 'B' -> U.putByte(target, offset, (byte) value);
+                case 'S', 'C' -> U.putShort(target, offset, (short) value);
+                case 'I', 'F' -> U.putInt(target, offset, (int) value);
+                case 'J', 'D' -> U.putLong(target, offset, (long) value);
+                default -> throw new AssertionError(kind);
+            }
+        }
+    }
+
+    private static Slot[] layout(Class<?> type) throws IOException {
+        List<Slot> fields = new ArrayList<>();
+        for (Class<?> owner = type; owner != null; owner = owner.getSuperclass()) {
+            for (Field field : owner.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                // The VM-wide bundle cache belongs to the new process. keySet is a LazyConstant.
+                if (owner == ResourceBundle.class && field.getName().equals("cacheKey")) continue;
+                if (owner == Throwable.class && field.getName().equals("backtrace")) continue;
+                fields.add(Slot.of(field, false));
+            }
+        }
+        fields.sort(Comparator.comparing((Slot s) -> s.field.getDeclaringClass().getName())
+                .thenComparing(s -> s.field.getName()));
+        return fields.toArray(Slot[]::new);
+    }
+
+    private static final class Writer {
+        final LoaderRegistry registry;
+        final IdentityHashMap<Object, Integer> ids = new IdentityHashMap<>();
+        final List<Object> graph = new ArrayList<>();
+        final Map<Class<?>, Slot[]> layouts = new LinkedHashMap<>();
+        final List<Integer> weak = new ArrayList<>();
+        final ByteArrayOutputStream mapBytes = new ByteArrayOutputStream();
+        final DataOutputStream maps = new DataOutputStream(mapBytes);
+
+        final Set<Class<?>> frozen;
+
+        Writer(LoaderRegistry registry, Set<Class<?>> frozen) {
+            this.frozen = frozen;
+            this.registry = registry;
+            graph.add(null);
+            ids.put(null, 0);
+        }
+
+        int id(Object value) {
+            Integer id = ids.get(value);
+            if (id != null) return id;
+            int next = graph.size();
+            graph.add(value);
+            ids.put(value, next);
+            return next;
+        }
+
+        byte[] encode(Field[] roots) throws IOException, ReflectiveOperationException {
+            var footer = new ByteArrayOutputStream();
+            var meta = new DataOutputStream(footer);
+            meta.writeInt(MAGIC);
+            meta.writeInt(roots.length);
+            for (Field field : roots) Slot.of(field, true).describe(meta, registry);
+            var values = new ByteArrayOutputStream();
+            var rootValues = new DataOutputStream(values);
+            for (Field field : roots) {
+                Slot slot = Slot.of(field, true);
+                slot.write(rootValues, slot.base, this);
+            }
+
+            var bytes = new ByteArrayOutputStream();
+            var allocations = new DataOutputStream(bytes);
+            var offsets = new ArrayList<Integer>();
+            for (int first = 1; first < graph.size(); first += CHUNK) {
+                offsets.add(bytes.size());
+                var body = new ByteArrayOutputStream();
+                var fields = new DataOutputStream(body);
+                for (int i = first; i < first + CHUNK && i < graph.size(); i++)
+                    writeObject(i, graph.get(i), allocations, fields);
+                offsets.add(bytes.size());
+                body.writeTo(bytes);
+            }
+            offsets.add(bytes.size());
+            meta.writeInt(layouts.size());
+            for (var entry : layouts.entrySet()) {
+                meta.writeInt(registry.classId(entry.getKey()));
+                meta.writeInt(entry.getValue().length);
+                for (Slot slot : entry.getValue()) slot.describe(meta, registry);
+            }
+            meta.writeInt(graph.size() - 1);
+            for (int offset : offsets) meta.writeInt(offset);
+            for (int i : weak) writeEntries(i, (Map<?, ?>) graph.get(i), true);
+            maps.writeInt(0);
+            mapBytes.writeTo(footer);
+            values.writeTo(footer);
+            int start = bytes.size();
+            footer.writeTo(bytes);
+            allocations.writeInt(start);
+            return bytes.toByteArray();
+        }
+
+        private void writeObject(int index, Object value, DataOutputStream out, DataOutputStream fields)
+                throws IOException, ReflectiveOperationException {
+            Class<?> type = value.getClass();
+            if (type.isArray()) {
+                out.writeInt(ARRAY);
+                out.writeInt(registry.classId(type));
+                out.writeInt(Array.getLength(value));
+                if (value instanceof Object[] array) {
+                    for (Object element : array) fields.writeInt(id(element));
+                } else SemanticCodecs.writeArray(out, value);
+            } else if (type == WeakHashMap.class) {
+                out.writeInt(WEAK);
+                weak.add(index);
+            } else if (type == HashMap.class || type == IdentityHashMap.class || type == LinkedHashMap.class
+                    || type == ConcurrentHashMap.class) {
+                out.writeInt(type == HashMap.class ? HASH : type == LinkedHashMap.class ? LINKED
+                        : type == ConcurrentHashMap.class ? CONCURRENT : IDENTITY);
+                var map = (Map<?, ?>) value;
+                out.writeInt(map.size());
+                if (type == LinkedHashMap.class)
+                    out.writeBoolean(U.getBoolean(value, U.objectFieldOffset(type, "accessOrder")));
+                writeEntries(index, map, false);
+            } else {
+                // A frozen enum's constants are graph objects. Its values() table does not exist yet.
+                Class<?> owner = value instanceof Enum<?> e ? e.getDeclaringClass() : type;
+                boolean raw = frozen.contains(owner) && !(value instanceof ClassLoader);
+                if (!raw && SemanticCodecs.write(out, value, registry, this::id)) return;
+                Slot[] slots = layouts.get(type);
+                if (slots == null) {
+                    slots = layout(type);
+                    layouts.put(type, slots);
+                }
+                out.writeInt(registry.classId(type));
+                for (var slot : slots) slot.write(fields, value, this);
+            }
+        }
+
+        // A weak map must never promote an otherwise unreachable key or value.
+        private void writeEntries(int index, Map<?, ?> map, boolean onlyLive) throws IOException {
+            maps.writeInt(index);
+            for (var entry : map.entrySet()) {
+                Object key = entry.getKey(), value = entry.getValue();
+                if (onlyLive && !ids.containsKey(key)) continue;
+                if (onlyLive && !ids.containsKey(value)) {
+                    if (value.getClass() != Object.class || key == null
+                            || !key.getClass().getName().equals("com.fs.starfarer.campaign.CampaignEngine")) continue;
+                    maps.writeInt(id(key));
+                    maps.writeInt(-1); // Presence marker in CampaignEngine.allInstances.
+                    continue;
+                }
+                maps.writeInt(id(key));
+                maps.writeInt(id(value));
+            }
+            maps.writeInt(-1);
+        }
+    }
+
+    private static final class Reader {
+        final LoaderRegistry registry;
+        final byte[] data;
+        final Map<Class<?>, Slot[]> layouts = new IdentityHashMap<>();
+        final List<Runnable> completions = Collections.synchronizedList(new ArrayList<>());
+        final Thread main = Thread.currentThread();
+        Object[] graph;
+        int[] offsets;
+        int[][] targets;
+
+        Reader(LoaderRegistry registry, byte[] data) {
+            this.registry = registry;
+            this.data = data;
+        }
+
+        Object object(int id) throws IOException {
+            if (id < 0 || id >= graph.length) throw new IOException("Invalid object ID " + id);
+            return graph[id];
+        }
+
+        void restore(Field[] roots) throws IOException, ReflectiveOperationException {
+            int end = data.length - 4;
+            int footer = ByteBuffer.wrap(data).getInt(end);
+            var in = input(data, footer, end);
+            if (in.readInt() != MAGIC) throw new IOException("Invalid heap header");
+            int rootCount = in.readInt();
+            if (rootCount < 0 || rootCount > in.available() / 11 || roots != null && roots.length != rootCount)
+                throw new IOException("Invalid root count");
+            Slot[] statics = new Slot[rootCount];
+            for (int i = 0; i < rootCount; i++) {
+                if (roots != null) {
+                    statics[i] = Slot.of(roots[i], true);
+                    statics[i].validate(in, registry);
+                    continue;
+                }
+                Class<?> owner = registry.resolveClass(in.readInt());
+                String name = in.readUTF();
+                Class<?> type = registry.resolveClass(in.readInt());
+                Field field = Arrays.stream(owner.getDeclaredFields())
+                        .filter(f -> f.getName().equals(name) && f.getType() == type).findFirst().orElseThrow();
+                statics[i] = Slot.of(field, true);
+                if (in.readByte() != statics[i].kind) throw new IOException("Changed static " + field);
+            }
+            int count = in.readInt();
+            for (int i = 0; i < count; i++) {
+                Class<?> type = registry.resolveClass(in.readInt());
+                Slot[] slots = layout(type);
+                if (slots.length != in.readInt()) throw new IOException("Changed layout " + type);
+                for (var slot : slots) slot.validate(in, registry);
+                layouts.put(type, slots);
+            }
+            int size = in.readInt();
+            if (size < 0 || size > footer / 4) throw new IOException("Invalid graph size");
+            graph = new Object[size + 1];
+            int chunks = Math.ceilDiv(size, CHUNK);
+            targets = new int[chunks][];
+            offsets = new int[chunks * 2 + 1];
+            for (int i = 0; i < offsets.length; i++) {
+                offsets[i] = in.readInt();
+                if (i > 0 && offsets[i] < offsets[i - 1]) throw new IOException("Unordered chunk offsets");
+            }
+            if (offsets[0] != 0 || offsets[chunks * 2] != footer) throw new IOException("Bad heap bounds");
+            parallel(chunks, true);
+            parallel(chunks, false);
+            completions.forEach(Runnable::run);
+            readMaps(in);
+
+            // Commit only after every root value, including the last one, has passed validation.
+            Object[] values = new Object[rootCount];
+            for (int i = 0; i < rootCount; i++) values[i] = statics[i].read(in, this);
+            exhausted(in);
+            for (int i = 0; i < rootCount; i++) statics[i].set(statics[i].base, values[i]);
+            U.fullFence();
+        }
+
+        private void parallel(int chunks, boolean allocate) throws IOException {
+            try {
+                IntStream.range(0, chunks).parallel().forEach(chunk -> {
+                    int start = 2 * chunk + (allocate ? 0 : 1);
+                    int first = 1 + chunk * CHUNK, limit = Math.min(first + CHUNK, graph.length);
+                    try {
+                        var in = input(data, offsets[start], offsets[start + 1]);
+                        if (allocate) {
+                            // Only newly allocated instances and arrays can be field targets.
+                            // A profile cannot redirect a write to a canonical or live VM object.
+                            int[] writable = new int[limit - first];
+                            int count = 0;
+                            for (int i = first; i < limit; i++) {
+                                int tag = in.readInt();
+                                graph[i] = allocate(tag, in);
+                                if (tag >= 0 || graph[i] instanceof Object[]) writable[count++] = i;
+                            }
+                            targets[chunk] = Arrays.copyOf(writable, count);
+                        } else {
+                            for (int id : targets[chunk]) fill(in, graph[id]);
+                        }
+                        exhausted(in);
+                    } catch (IOException | ReflectiveOperationException e) {
+                        throw new UncheckedIOException(new IOException("Heap chunk " + chunk, e));
+                    }
+                });
+            } catch (UncheckedIOException e) {
+                throw e.getCause();
+            }
+        }
+
+        private Object allocate(int tag, DataInputStream in) throws IOException, ReflectiveOperationException {
+            if (tag >= 0) {
+                Class<?> type = registry.resolveClass(tag);
+                if (!layouts.containsKey(type)) throw new IOException("Unknown layout " + type);
+                return U.allocateInstance(type);
+            }
+            return switch (tag) {
+                case ARRAY -> {
+                    Class<?> type = registry.resolveClass(in.readInt());
+                    int length = in.readInt();
+                    if (!type.isArray() || length < 0) throw new IOException("Bad array");
+                    boolean primitive = type.componentType().isPrimitive();
+                    int bound = primitive ? in.available() / U.arrayIndexScale(type) : data.length / 4;
+                    if (length > bound) throw new IOException("Bad array size");
+                    Object array = Array.newInstance(type.componentType(), length);
+                    if (primitive) SemanticCodecs.readArray(in, array);
+                    yield array;
+                }
+                case HASH -> HashMap.newHashMap(in.readInt());
+                case LINKED -> new LinkedHashMap<>(in.readInt(), 0.75f, in.readBoolean());
+                case IDENTITY -> new IdentityHashMap<>(in.readInt());
+                case CONCURRENT -> new ConcurrentHashMap<>(in.readInt());
+                case WEAK -> new WeakHashMap<>();
+                default -> SemanticCodecs.read(tag, in, registry, graph, completions, main);
+            };
+        }
+
+        private void fill(DataInputStream in, Object target) throws IOException {
+            if (target instanceof Object[] array) {
+                for (int i = 0; i < array.length; i++) {
+                    Object value = object(in.readInt());
+                    if (value != null && !target.getClass().componentType().isInstance(value))
+                        throw new IOException("Incompatible array element " + i);
+                    array[i] = value;
+                }
+            } else {
+                Slot[] slots = layouts.get(target.getClass());
+                if (slots == null) throw new IOException("Unexpected field target");
+                for (Slot slot : slots) slot.set(target, slot.read(in, this));
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private void readMaps(DataInputStream in) throws IOException {
+            for (int id; (id = in.readInt()) != 0;) {
+                Object target = object(id);
+                if (!(target instanceof HashMap || target instanceof IdentityHashMap || target instanceof WeakHashMap
+                        || target instanceof ConcurrentHashMap))
+                    throw new IOException("Invalid map ID " + id);
+                Map<Object, Object> map = (Map<Object, Object>) target;
+                for (int key; (key = in.readInt()) != -1;) {
+                    int value = in.readInt();
+                    map.put(object(key), value == -1 && target instanceof WeakHashMap ? new Object() : object(value));
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,314 @@
+package io.github.cyrrp.afap;
+
+import jdk.internal.misc.Unsafe;
+
+import java.io.*;
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.instrument.*;
+import java.lang.invoke.MethodHandles.Lookup;
+import java.lang.reflect.Field;
+import java.net.*;
+import java.nio.ByteBuffer;
+import java.security.*;
+import java.security.cert.Certificate;
+import java.util.*;
+
+import static java.lang.constant.ConstantDescs.*;
+import static java.lang.invoke.MethodHandles.Lookup.ClassOption.*;
+
+/** IDs are local to one snapshot. Register classes while walking the graph, then save the table. */
+public final class LoaderRegistry {
+    private static final String JANINO = "com.genir.renderer.overrides.loading.MultiThreadedJaninoClassLoader";
+    private static final String SCRIPTS = "com.fs.starfarer.loading.scripts.ScriptClassLoader";
+    private static final int MAGIC = 0x41464c01;
+    private static final Map<ClassLoader, Map<String, byte[]>> definitions = new WeakHashMap<>();
+    private static volatile boolean recording;
+
+    private final List<ClassLoader> loaders = new ArrayList<>();
+    private final List<Class<?>> types = new ArrayList<>();
+    private final Map<Class<?>, Integer> ids = new IdentityHashMap<>();
+    private final Map<URL, ProtectionDomain> domains = new HashMap<>();
+    private final int base;
+
+    public LoaderRegistry(ClassLoader gameLoader) {
+        loaders.add(null);
+        loaderId(ClassLoader.getPlatformClassLoader());
+        loaderId(ClassLoader.getSystemClassLoader());
+        loaderId(gameLoader);
+        base = loaders.size();
+    }
+
+    static void enableAccess(Instrumentation instrumentation) {
+        instrumentation.redefineModule(Object.class.getModule(), Set.of(),
+                Map.of("jdk.internal.misc", Set.of(LoaderRegistry.class.getModule())), Map.of(), Set.of(), Map.of());
+    }
+
+    static void installLambdaCapture(Instrumentation instrumentation, boolean capture) throws Exception {
+        try (var resource = LoaderRegistry.class.getResourceAsStream("/afap-libs/LambdaCollector.class")) {
+            byte[] collector = Objects.requireNonNull(resource).readAllBytes();
+            Unsafe.getUnsafe().defineClass(null, collector, 0, collector.length, null, null);
+        }
+        Class.forName("io.github.cyrrp.afap.LambdaCollector", true, null);
+        recording = true;
+        if (!capture) return;
+        Class<?> factory = Class.forName("java.lang.invoke.InnerClassLambdaMetafactory");
+        var hook = new LambdaHook();
+        instrumentation.addTransformer(hook, true);
+        try {
+            instrumentation.retransformClasses(factory);
+        } finally {
+            instrumentation.removeTransformer(hook);
+        }
+        if (!hook.installed) throw new IllegalStateException("Unsupported lambda factory on " + Runtime.version());
+    }
+
+    static void remember(ClassLoader loader, String name, byte[] bytes) {
+        if (loader == ClassLoader.getSystemClassLoader() || loader.getClass().getName().equals(JANINO)) return;
+        synchronized (definitions) {
+            if (!recording) return;
+            definitions.computeIfAbsent(loader, _ -> new HashMap<>()).put(name.replace('/', '.'), bytes);
+        }
+    }
+
+    static void stopRecording() {
+        if (!recording) return;
+        synchronized (definitions) {
+            recording = false;
+            definitions.clear();
+        }
+        LambdaCollector.stop();
+    }
+
+    /** Save the result of ClassFile.build in a fresh local, independent of the JDK's slot layout. */
+    private static final class LambdaHook implements ClassFileTransformer, CodeTransform {
+        private int slot = -1;
+        private int hooks;
+        private boolean installed;
+
+        @Override public byte[] transform(ClassLoader loader, String name, Class<?> type,
+                                          ProtectionDomain domain, byte[] bytes) {
+            if (!"java/lang/invoke/InnerClassLambdaMetafactory".equals(name)) return null;
+            var cf = ClassFile.of();
+            var model = cf.parse(bytes);
+            byte[] result = cf.transformClass(model, ClassTransform.transformingMethodBodies(
+                    method -> method.methodName().equalsString("generateInnerClass"), this));
+            installed = hooks == 1;
+            return installed ? result : null;
+        }
+
+        @Override public void accept(CodeBuilder code, CodeElement element) {
+            if (element instanceof InvokeInstruction call && call.name().equalsString("build")
+                    && call.typeSymbol().returnType().equals(CD_byte.arrayType())) {
+                slot = code.allocateLocal(TypeKind.REFERENCE);
+                code.with(element).dup().astore(slot);
+                return;
+            }
+            if (element instanceof Instruction i && i.opcode() == Opcode.ARETURN && slot >= 0) {
+                var factory = ClassDesc.of("java.lang.invoke.InnerClassLambdaMetafactory");
+                code.dup().aload(0).getfield(factory, "targetClass", CD_Class).aload(slot)
+                        .aload(0).getfield(factory, "useImplMethodHandle", CD_boolean)
+                        .invokestatic(ClassDesc.of("io.github.cyrrp.afap.LambdaCollector"), "remember",
+                                MethodTypeDesc.of(CD_void, CD_Class, CD_Class, CD_byte.arrayType(), CD_boolean));
+                hooks++;
+            }
+            code.with(element);
+        }
+    }
+
+    int loaderId(ClassLoader loader) {
+        for (int i = 0; i < loaders.size(); i++) if (loaders.get(i) == loader) return i;
+        loaderId(loader.getParent());
+        loaderId(loader.getClass().getClassLoader());
+        loaders.add(loader);
+        return loaders.size() - 1;
+    }
+
+    ClassLoader loader(int id) { return loaders.get(id); }
+
+    public int classId(Class<?> type) {
+        Integer old = ids.get(type);
+        if (old != null) return old;
+        if (type.isHidden()) {
+            Object[] proxy = LambdaCollector.lookup(type);
+            if (proxy == null) throw new IllegalArgumentException("Uncaptured hidden class " + type);
+            classId((Class<?>) proxy[0]);
+        }
+        loaderId(type.getClassLoader());
+        int id = types.size();
+        ids.put(type, id);
+        types.add(type);
+        return id;
+    }
+
+    public Class<?> resolveClass(int id) { return types.get(id); }
+
+    private static final class Bytecode {
+        private final Map<ByteBuffer, Integer> ids = new LinkedHashMap<>();
+
+        int intern(byte[] code) {
+            return code == null ? -1 : ids.computeIfAbsent(ByteBuffer.wrap(code), _ -> ids.size());
+        }
+
+        void write(DataOutputStream out) throws IOException {
+            out.writeInt(ids.size());
+            for (var code : ids.keySet()) {
+                out.writeInt(code.remaining());
+                out.write(code.array());
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, byte[]> scripts(ClassLoader loader) throws ReflectiveOperationException {
+        Field field = loader.getClass().getDeclaredField("bytecodeCache");
+        field.setAccessible(true);
+        return (Map<String, byte[]>) field.get(loader);
+    }
+
+    public void capture(ProfileStore store) throws IOException, ReflectiveOperationException {
+        var pool = new Bytecode();
+        var body = new ByteArrayOutputStream();
+        var out = new DataOutputStream(body);
+        out.writeInt(base);
+        out.writeInt(loaders.size());
+        for (int i = 1; i < loaders.size(); i++) {
+            var loader = loaders.get(i);
+            String name = loader.getClass().getName();
+            out.writeUTF(name);
+            if (i < base) continue;
+            out.writeInt(loaderId(loader.getParent()));
+            out.writeInt(loaderId(loader.getClass().getClassLoader()));
+            if (loader instanceof URLClassLoader urls) {
+                out.writeInt(urls.getURLs().length);
+                for (URL url : urls.getURLs()) out.writeUTF(url.toExternalForm());
+            } else if (name.equals(JANINO)) {
+                var cache = scripts(loader);
+                out.writeInt(cache.size());
+                for (var script : cache.entrySet()) {
+                    out.writeUTF(script.getKey());
+                    out.writeInt(pool.intern(script.getValue()));
+                }
+            } else if (!name.equals(SCRIPTS)) throw new IOException("Unknown loader " + name);
+        }
+        out.writeInt(types.size());
+        for (Class<?> type : types) {
+            Object[] proxy = type.isHidden() ? LambdaCollector.lookup(type) : null;
+            out.writeInt(proxy == null ? -1 : classId((Class<?>) proxy[0]));
+            if (proxy != null) {
+                out.writeInt(pool.intern((byte[]) proxy[1]));
+                continue;
+            }
+            out.writeUTF(type.getName());
+            out.writeInt(loaderId(type.getClassLoader()));
+            synchronized (definitions) {
+                var classes = definitions.get(type.getClassLoader());
+                out.writeInt(pool.intern(classes == null ? null : classes.get(type.getName())));
+            }
+            CodeSource source = type.getProtectionDomain().getCodeSource();
+            out.writeUTF(source == null || source.getLocation() == null ? "" : source.getLocation().toExternalForm());
+        }
+        var image = new ByteArrayOutputStream();
+        var header = new DataOutputStream(image);
+        header.writeInt(MAGIC);
+        pool.write(header);
+        body.writeTo(image);
+        store.writeBlob("classes", image.toByteArray());
+    }
+
+    public static LoaderRegistry restore(ProfileStore store, ClassLoader gameLoader)
+            throws IOException, ReflectiveOperationException {
+        return restore(store.readBlob("classes"), gameLoader);
+    }
+
+    static LoaderRegistry restore(byte[] data, ClassLoader gameLoader) throws IOException, ReflectiveOperationException {
+        var registry = new LoaderRegistry(gameLoader);
+        var in = new DataInputStream(new ByteArrayInputStream(data));
+        if (in.readInt() != MAGIC) throw new IOException("Invalid class table");
+        byte[][] pool = new byte[in.readInt()][];
+        for (int i = 0; i < pool.length; i++) {
+            int length = in.readInt();
+            if (length < 0 || length > in.available()) throw new EOFException();
+            pool[i] = in.readNBytes(length);
+        }
+        registry.readLoaders(in, pool);
+        int count = in.readInt();
+        for (int i = 0; i < count; i++) {
+            int host = in.readInt();
+            Class<?> type;
+            if (host >= 0) {
+                Class<?> owner = registry.resolveClass(host);
+                byte[] bytes = pool[in.readInt()];
+                type = trustedLookup().in(owner).defineHiddenClass(bytes, true, NESTMATE, STRONG).lookupClass();
+                LambdaCollector.remember(type, owner, bytes, false);
+            } else {
+                String name = in.readUTF();
+                ClassLoader loader = registry.loader(in.readInt());
+                int code = in.readInt();
+                String location = in.readUTF();
+                type = registry.defineOrLoad(loader, name, code < 0 ? null : pool[code],
+                        location.isEmpty() ? null : url(location));
+                if (type.getClassLoader() != loader) throw new IOException("Changed defining loader for " + name);
+            }
+            if (registry.classId(type) != i) throw new IOException("Duplicate class " + type);
+        }
+        if (in.available() != 0) throw new IOException("Trailing class data");
+        return registry;
+    }
+
+    @SuppressWarnings("deprecation") // FR may supply file URLs containing literal spaces.
+    private static URL url(String value) throws MalformedURLException { return new URL(value); }
+
+    private void readLoaders(DataInputStream in, byte[][] pool) throws IOException, ReflectiveOperationException {
+        if (base != in.readInt()) throw new IOException("Changed game loader chain");
+        int count = in.readInt();
+        for (int i = 1; i < count; i++) {
+            String name = in.readUTF();
+            if (i < base) {
+                if (!loader(i).getClass().getName().equals(name)) throw new IOException("Changed loader " + name);
+                continue;
+            }
+            ClassLoader parent = loader(in.readInt());
+            Class<?> type = Class.forName(name, false, loader(in.readInt()));
+            ClassLoader result;
+            if (URLClassLoader.class.isAssignableFrom(type)) {
+                var urls = new URL[in.readInt()];
+                for (int j = 0; j < urls.length; j++) urls[j] = url(in.readUTF());
+                var ctor = type.asSubclass(URLClassLoader.class).getDeclaredConstructor(URL[].class, ClassLoader.class);
+                ctor.setAccessible(true);
+                result = ctor.newInstance(urls, parent);
+            } else if (name.equals(SCRIPTS) || name.equals(JANINO)) {
+                result = type.asSubclass(ClassLoader.class).getConstructor(ClassLoader.class).newInstance(parent);
+                if (name.equals(JANINO)) {
+                    var cache = scripts(result);
+                    for (int j = in.readInt(); j > 0; j--) cache.put(in.readUTF(), pool[in.readInt()]);
+                }
+            } else throw new IOException("Unknown loader " + name);
+            loaders.add(result);
+        }
+    }
+
+    // privateLookupIn loses MODULE across mod loaders. Hidden nestmates require full privilege.
+    static Lookup trustedLookup() throws ReflectiveOperationException {
+        Field field = Lookup.class.getDeclaredField("IMPL_LOOKUP");
+        Unsafe u = Unsafe.getUnsafe();
+        return (Lookup) u.getReference(u.staticFieldBase(field), u.staticFieldOffset(field));
+    }
+
+    public synchronized Class<?> defineOrLoad(ClassLoader loader, String name, byte[] code, URL source)
+            throws ClassNotFoundException {
+        Class<?> primitive = Class.forPrimitiveName(name);
+        if (primitive != null) return primitive;
+        try {
+            return Class.forName(name, false, loader);
+        } catch (ClassNotFoundException missing) {
+            if (code == null) throw missing;
+            remember(loader, name, code);
+            var domain = domains.computeIfAbsent(source,
+                    url -> new ProtectionDomain(new CodeSource(url, (Certificate[]) null), null));
+            return Unsafe.getUnsafe().defineClass(name, code, 0, code.length, loader, domain);
+        }
+    }
+}
