@@ -1,9 +1,15 @@
-param([string]$GameDir = "$PSScriptRoot\..\..", [switch]$Uninstall, [switch]$All, [string]$Target)
+param([string]$GameDir = "$PSScriptRoot\..\..", [switch]$Uninstall, [switch]$All, [string]$Target, [string]$ModDir)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $GameDir).Path
-$jar = Join-Path $root 'mods\AFAP\agent\AFAPAgent.jar'
+$modRoot = if ($ModDir) { (Resolve-Path -LiteralPath $ModDir).Path }
+    elseif ((Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path -eq $root) { (Resolve-Path -LiteralPath $PSScriptRoot).Path }
+    else { Join-Path $root 'mods\AFAP' }
+$modFolder = Split-Path -Leaf $modRoot
+$jar = Join-Path $modRoot 'agent\AFAPAgent.jar'
 if (!(Test-Path -LiteralPath $jar -PathType Leaf)) { throw "Missing AFAP agent: $jar. Build or install the JAR first." }
-$agent = '-javaagent:../mods/AFAP/agent/AFAPAgent.jar'
+$agentArg = "-javaagent:../mods/$modFolder/agent/AFAPAgent.jar"
+$agent = if ($agentArg -match '\s') { "`"$agentArg`"" } else { $agentArg }
+$afapPattern = '^-javaagent:(?:.*[/\\])?AFAPAgent\.jar(?:=|$)'
 $depth = '-Djdk.xml.maxElementDepth=256'
 # Round-trip every original byte, including BOM, comments and non-ASCII paths.
 $encoding = [Text.Encoding]::GetEncoding(28591)
@@ -32,7 +38,7 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
         $arg = $token.Value.Replace('"', '')
         if (!$arg.StartsWith('-')) { continue }
         if (!$first) { $first = $token }
-        if ($arg -eq $agent) { $installed = $token }
+        if ($arg -match $afapPattern) { $installed = $token }
         elseif ($arg -match '^-Djdk\.xml\.maxElementDepth=') { $xml = $token }
         elseif ($arg -match '^-(?:classpath|cp|-class-path)$') { $cp = $token }
         elseif ($arg -match '^-javaagent:(?:.*[/\\])?fr\.jar(?:=|$)') { $fr = $token }
@@ -47,7 +53,7 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
         if ($original) {
             $old = $encoding.GetString([IO.File]::ReadAllBytes($original.FullName))
             # Restore the exact input unless the player has since edited it.
-            if ($old -notmatch [regex]::Escape($agent) -and (Edit-AfapOptions $old $path $false) -ceq $text) { return $old }
+            if ($old -notmatch 'AFAPAgent\.jar' -and (Edit-AfapOptions $old $path $false) -ceq $text) { return $old }
             if ($xml -and $xml.Value.Replace('"', '') -eq $depth -and $old -notmatch '-Djdk\.xml\.maxElementDepth=') {
                 if ($xml.Index -lt $installed.Index) { return Remove-AfapOption (Remove-AfapOption $text $installed) $xml }
                 $text = Remove-AfapOption $text $xml

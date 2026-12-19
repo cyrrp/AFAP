@@ -54,6 +54,14 @@ try {
         [IO.File]::ReadAllText("$root\vmparams") -cne $original["$root\vmparams"]) { throw 'Incorrect -Target selection' }
     & $uninstall $root -All
     if ([IO.File]::ReadAllText("$core\vmparams") -cne $vanilla) { throw 'Explicit uninstall failed' }
+    $tagged = New-Item -ItemType Directory -Force "$root\mods\(OPTIMIZATION) AFAP\agent"
+    New-Item -ItemType File -Force "$tagged\AFAPAgent.jar" | Out-Null
+    & $install $root -ModDir "$root\mods\(OPTIMIZATION) AFAP"
+    if ([IO.File]::ReadAllText("$core\fr.vmparams") -notmatch [regex]::Escape('"-javaagent:../mods/(OPTIMIZATION) AFAP/agent/AFAPAgent.jar"')) {
+        throw 'Tagged folder path not quoted or installed'
+    }
+    & $uninstall $root -ModDir "$root\mods\(OPTIMIZATION) AFAP"
+    if ([IO.File]::ReadAllText("$core\fr.vmparams") -cne $original["$core\fr.vmparams"]) { throw 'Tagged folder uninstall failed' }
     $locked = [IO.File]::Open("$root\vmparams", 'Open', 'Read', 'Read')
     try {
         $failed = $false
