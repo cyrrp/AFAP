@@ -8,9 +8,12 @@ if not exist fr.vmparams (
     echo AFAP direct launch requires Faster Rendering and fr.vmparams.
     exit /b 1
 )
-set "JVM=..\jre\bin\java.exe"
-if defined JAVA_HOME set "JVM=%JAVA_HOME%\bin\java.exe"
-if not exist "%JVM%" set "JVM=java.exe"
+set "JVM="
+for /d %%D in ("..\jdk-28*" "..\jdk-27*") do if not defined JVM if exist "%%~fD\bin\java.exe" set "JVM=%%~fD\bin\java.exe"
+if not defined JVM if exist "..\JDK\bin\java.exe" set "JVM=..\JDK\bin\java.exe"
+if not defined JVM if exist "..\jre\bin\java.exe" set "JVM=..\jre\bin\java.exe"
+if not defined JVM if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JVM=%JAVA_HOME%\bin\java.exe"
+if not defined JVM set "JVM=java.exe"
 "%JVM%" -DlaunchDirect=true @fr.vmparams
 if not "%ERRORLEVEL%"=="79" exit /b %ERRORLEVEL%
 echo AFAP restore failed. Starting once with AFAP disabled.

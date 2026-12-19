@@ -24,10 +24,7 @@ public record AfapConfig(Path modDir, Path gameDir, Path cacheDir, int compressi
         String game = option(properties, "gameDir", "");
         Path root = game.isBlank() ? modDir.getParent().getParent() : Path.of(game).toAbsolutePath().normalize();
         String cache = option(properties, "cacheDir", "");
-        String local = System.getenv("LOCALAPPDATA");
-        Path directory = !cache.isBlank() ? modDir.resolve(cache).normalize()
-                : local == null || local.isBlank() ? Path.of(System.getProperty("user.home"), ".starsector-afap")
-                : Path.of(local, "StarsectorAFAP");
+        Path directory = cache.isBlank() ? modDir.resolve("cache") : modDir.resolve(cache).normalize();
         return new AfapConfig(modDir, root, directory, Integer.parseInt(option(properties, "compressionLevel", "1")),
                 flag(properties, "enabled", true), flag(properties, "forceRebuild", false),
                 flag(properties, "verboseLog", false));

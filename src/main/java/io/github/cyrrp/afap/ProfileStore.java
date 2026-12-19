@@ -271,8 +271,9 @@ public final class ProfileStore implements AutoCloseable {
         Path core = config.gameDir().resolve("starsector-core");
         Path mods = config.gameDir().resolve("mods");
         Path enabledFile = mods.resolve("enabled_mods.json");
+        Path cache = config.cacheDir();
         var scans = new ArrayList<ForkJoinTask<byte[]>>();
-        scans.add(scan(core, 3));
+        scans.add(scan(core, 3, cache));
         String enabled = Files.readString(enabledFile);
         var array = ENABLED.matcher(enabled);
         if (!array.find()) throw new IOException("Missing enabledMods");
@@ -286,7 +287,7 @@ public final class ProfileStore implements AutoCloseable {
                 var id = MOD_ID.matcher(new String(Files.readAllBytes(info), StandardCharsets.UTF_8));
                 if (id.find() && wanted.contains(id.group(1))) {
                     found.add(id.group(1));
-                    scans.add(scan(dir, 3));
+                    scans.add(scan(dir, 3, cache));
                 }
             }
         }
@@ -312,14 +313,14 @@ public final class ProfileStore implements AutoCloseable {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static ForkJoinTask<byte[]> scan(Path root, int depth) {
+    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip) {
         return ForkJoinTask.adapt(() -> {
-            try { return metadata(root, depth); }
+            try { return metadata(root, depth, skip); }
             catch (IOException e) { throw new UncheckedIOException(e); }
         }).fork();
     }
 
-    private static byte[] metadata(Path root, int depth) throws IOException {
+    private static byte[] metadata(Path root, int depth, Path skip) throws IOException {
         var bytes = new ByteArrayOutputStream();
         var out = new DataOutputStream(bytes);
         out.writeUTF(root.toString());
@@ -328,10 +329,11 @@ public final class ProfileStore implements AutoCloseable {
         // NTFS enumerates names in order. Never open assets to hash their contents.
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                if (dir.equals(skip)) return FileVisitResult.SKIP_SUBTREE;
                 if (!dir.equals(root) && dir.getParent().getFileName().toString().equals("GraphicsLib")
                         && dir.getFileName().toString().equals("cache")) return FileVisitResult.SKIP_SUBTREE;
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
-                children.add(scan(dir, depth - 1));
+                children.add(scan(dir, depth - 1, skip));
                 return FileVisitResult.SKIP_SUBTREE;
             }
 

@@ -62,9 +62,7 @@ public final class AfapCoreTest {
         }
         AfapConfig defaults = AfapConfig.load(afap);
         assert defaults.gameDir().equals(game) && defaults.enabled() && defaults.compressionLevel() == 1;
-        String local = System.getenv("LOCALAPPDATA");
-        assert defaults.cacheDir().equals(local == null || local.isBlank()
-                ? Path.of(System.getProperty("user.home"), ".starsector-afap") : Path.of(local, "StarsectorAFAP"));
+        assert defaults.cacheDir().equals(afap.resolve("cache"));
         Files.writeString(afap.resolve("afap.properties"), "cacheDir=../../cache\nverboseLog=true\n");
         System.setProperty("afap.forceRebuild", "true");
         try {
