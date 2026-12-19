@@ -12,9 +12,9 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 
 ## Installation
 
-1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher.)
-2. Double-click `AFAP.bat` inside `mods\AFAP` and choose **1. Install AFAP** (or run `AFAP.bat install`). This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent. For large modded saves it sets `-Djdk.xml.maxElementDepth=256` unless the launcher already specifies a depth or an XML configuration file such as Mikohime's `miko_jxp.properties`.
-3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an installer menu and optional shortcut.
+1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher)
+2. Double-click `AFAP.bat` inside `mods\AFAP` and choose **1. Install AFAP**. This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent. For large modded saves it sets `-Djdk.xml.maxElementDepth=256` unless the launcher already specifies a depth or an XML configuration file such as Mikohime's `miko_jxp.properties`.
+3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat`.
 
 The first launch loads normally while building the cache; every launch after that restores directly to the main menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
 
@@ -22,7 +22,7 @@ The first launch loads normally while building the cache; every launch after tha
 
 ### Manual agent order
 
-`AFAP.bat install` keeps Mikohime's optional FR Resource Cache agent and its arguments before `fr.jar`. The resource cache speeds up full loads. AFAP skips that loading step on restore. Keep Faster Rendering before AFAP and StarsectorPrepatcher last.
+`AFAP.bat install` keeps Mikohime's optional FR Resource Cache agent and its arguments before `fr.jar`. Keep Faster Rendering before AFAP and StarsectorPrepatcher last.
 
 ```text
 -javaagent:fr.jar
