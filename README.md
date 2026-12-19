@@ -13,8 +13,8 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 ## Installation
 
 1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher.)
-2. Run `AFAP.bat install` inside `mods\AFAP`. This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent and sets `-Djdk.xml.maxElementDepth=256` if absent (prevents Java 28 from hitting its default XML nesting limit of 100 on large modded saves).
-3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an optional shortcut.
+2. Double-click `AFAP.bat` inside `mods\AFAP` and choose **1. Install AFAP** (or run `AFAP.bat install`). This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent and sets `-Djdk.xml.maxElementDepth=256` if absent (prevents Java 28 from hitting its default XML nesting limit of 100 on large modded saves).
+3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat` — it is only an installer menu and optional shortcut.
 
 The first launch loads normally while building the cache; every launch after that restores directly to the main menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
 
@@ -50,4 +50,4 @@ Edit `mods\AFAP\afap.properties` while the game is closed:
 ## Reset and uninstall
 
 - **Reset cache:** close Starsector and delete `mods\AFAP\cache`.
-- **Uninstall:** run `AFAP.bat uninstall`, then delete the `mods\AFAP` folder.
+- **Uninstall:** double-click `AFAP.bat` and choose **2. Uninstall AFAP** (or run `AFAP.bat uninstall`), then delete the `mods\AFAP` folder.

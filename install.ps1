@@ -74,14 +74,22 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
 }
 
 $changes = @()
+$seen = 0
 foreach ($relative in $files) {
     $path = Join-Path $root $relative
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { continue }
     $old = $encoding.GetString([IO.File]::ReadAllBytes($path))
+    if ($All -or $Target -or [IO.Path]::GetFileName($path) -eq 'fr.vmparams' -or $old -match '-javaagent:(?:.*[/\\])?fr\.jar(?:=|\s|"|$)') { $seen++ }
     $new = Edit-AfapOptions $old $path $Uninstall.IsPresent
     if ($new -ceq $old) { continue }
     $action = if ($Uninstall) { 'uninstall' } else { 'install' }
     $changes += [pscustomobject]@{ Path=$path; Text=$new; Backup="$path.afap-$action-$stamp" }
+}
+if ($changes.Count -eq 0) {
+    if ($Uninstall) { Write-Host 'AFAP is not installed in any compatible launch file.' }
+    elseif ($seen -eq 0) { Write-Host "No compatible Faster Rendering launch file (fr.vmparams or Miko_Simple.txt with fr.jar) found under $root." }
+    else { Write-Host 'AFAP is already installed.' }
+    exit 0
 }
 $edited = @()
 try {
