@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 /** Lifecycle of one startup. Class initializers and native ID reservations are irreversible. */
 public final class AfapAgent {
@@ -21,6 +23,8 @@ public final class AfapAgent {
     private static BytecodeHooks hooks;
     private static ProfileStore store;
     private static String fingerprint;
+    private static Path saves;
+    private static Set<String> reload = Set.of();
     private static Set<Class<?>> before;
     private static Image image;
     private static FutureTask<LoaderRegistry> classes;
@@ -75,17 +79,25 @@ public final class AfapAgent {
             fingerprint = ProfileStore.fingerprint(config);
             store = new ProfileStore(config, fingerprint);
             mode = select(config, store.published());
+            saves = ProfileStore.savesDir(config);
+            if (mode == Mode.RESTORE) {
+                var changes = LunaTracker.changes(saves, store.readBlob("luna"));
+                if (changes.isEmpty()) mode = Mode.CAPTURE;
+                else reload = changes.get();
+            }
             long elapsed = System.nanoTime() - start;
             log(mode + " preflightMs=" + elapsed / 1e6 + " profile=" + fingerprint);
             boolean capture = mode == Mode.CAPTURE;
             store.openMedia(capture);
             LoaderRegistry.installLambdaCapture(inst, capture);
             if (capture) {
+                WarmCapture.start(store, config);
                 GpuSnapshot.start(store);
                 AudioSnapshot.start(store);
             } else image = new Image(store);
             hooks = new BytecodeHooks(mode, capture ? Set.of() : HeapSnapshot.frozen(store));
             inst.addTransformer(hooks);
+            if (capture) hooks.installTemporary(inst);
             if (config.verboseLog()) log("readyMs=" + (System.nanoTime() - start) / 1e6);
         } catch (Throwable failure) {
             failed(failure);
@@ -105,16 +117,44 @@ public final class AfapAgent {
         if (mode != Mode.CAPTURE || before == null) return;
         long start = System.nanoTime();
         try {
+            var reads = LunaTracker.stop();
+            WarmCapture.finish();
+            hooks.removeTemporary(instrumentation);
             GpuSnapshot.capture();
             AudioSnapshot.capture();
             HeapSnapshot.capture(store, instrumentation, before);
-            store.publish();
-            log("published captureMs=" + (System.nanoTime() - start) / 1e6);
+            store.writeBlob("luna", LunaTracker.snapshot(saves, reads));
+            log("captured captureMs=" + (System.nanoTime() - start) / 1e6);
+            publish(store);
+            store = null; // Only the publisher owns the writer lock now.
         } catch (Throwable failure) {
             failed(failure);
             return;
         }
         disable();
+    }
+
+    static Thread publish(ProfileStore target) {
+        var done = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
+                if (!done.await(20, TimeUnit.SECONDS)) log("publish timeout during shutdown");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "AFAP shutdown"));
+        return Thread.ofPlatform().daemon(false).name("AFAP publish").start(() -> {
+            long start = System.nanoTime();
+            try {
+                try (target) { target.publish(); }
+                log("published publishMs=" + (System.nanoTime() - start) / 1e6);
+            } catch (Throwable failure) {
+                log("background publish failed " + failure);
+                trace(failure);
+            } finally {
+                done.countDown();
+            }
+        });
     }
 
     // FR has read game settings by Display.create. Resolve mods while it builds the GL context.
@@ -131,7 +171,10 @@ public final class AfapAgent {
             prepare();
             AudioSnapshot.restore(store, image.audio);
             GpuSnapshot.restore(store, image.gpu);
-            HeapSnapshot.restore(image.heap, classes.get());
+            var registry = classes.get();
+            HeapSnapshot.restore(image.heap, registry);
+            LunaTracker.reload(registry, reload);
+            reload = Set.of();
             classes = null;
             image = null;
             applyPreferences();
@@ -160,6 +203,7 @@ public final class AfapAgent {
         boolean capture = mode == Mode.CAPTURE;
         mode = Mode.PASS_THROUGH;
         if (hooks != null) {
+            if (capture) hooks.removeTemporary(instrumentation);
             instrumentation.removeTransformer(hooks);
             hooks = null;
         }
@@ -167,8 +211,13 @@ public final class AfapAgent {
         if (capture) {
             GpuSnapshot.stopCapture();
             AudioSnapshot.stopCapture();
-            try { store.close(); }
-            catch (IOException e) { log("cache close failed " + e); }
+            if (store != null) {
+                WarmCapture.discard();
+                try { LunaTracker.stop(); }
+                catch (ReflectiveOperationException e) { log("LunaSettings cleanup failed " + e); }
+                try { store.close(); }
+                catch (IOException e) { log("cache close failed " + e); }
+            }
         }
         before = null;
         image = null;

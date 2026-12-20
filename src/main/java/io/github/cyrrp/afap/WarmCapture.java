@@ -1,0 +1,288 @@
+package io.github.cyrrp.afap;
+
+import java.awt.Color;
+import java.io.*;
+import java.lang.invoke.MethodHandle;
+import java.lang.reflect.Field;
+import java.nio.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.LongAdder;
+
+import io.github.cyrrp.afap.ProfileStore.MediaRef;
+import static io.github.cyrrp.afap.ProfileStore.Kind.*;
+
+/** Disposable startup caches. FR still resolves paths, chooses DDS, uploads and owns every buffer. */
+public final class WarmCapture {
+    static boolean expensive(long nanos) { return nanos >= 2_000_000; }
+    private static volatile WarmCapture active;
+    private final ProfileStore store;
+    private final FutureTask<MediaRef> environment;
+    private final List<Map<String, byte[]>> compilers = new ArrayList<>();
+    private final Set<String> preloaded = ConcurrentHashMap.newKeySet();
+    private final LongAdder janinoHits = new LongAdder();
+    private final Stats png = new Stats(), ogg = new Stats();
+    private final Map<Request, String> sources = new ConcurrentHashMap<>();
+    private final ThreadLocal<Request> request = new ThreadLocal<>();
+    private final LongAdder negative = new LongAdder(), json = new LongAdder();
+
+    private static final class Stats {
+        final LongAdder hits = new LongAdder(), misses = new LongAdder(), saved = new LongAdder();
+        final LongAdder stored = new LongAdder(), corrupt = new LongAdder();
+
+        @Override public String toString() {
+            return "hits=" + hits + " misses=" + misses + " stored=" + stored + " corrupt=" + corrupt
+                    + " savedMs=" + saved.sum() / 1e6;
+        }
+    }
+
+    private WarmCapture(ProfileStore store, AfapConfig config) throws IOException {
+        this.store = store;
+        store.openDecode();
+        environment = new FutureTask<>(() -> ProfileStore.scriptKey(config));
+        Thread.ofPlatform().daemon().name("AFAP script fingerprint").start(environment);
+    }
+
+    static void start(ProfileStore store, AfapConfig config) throws IOException {
+        active = new WarmCapture(store, config);
+    }
+
+    static void discard() { active = null; }
+
+    static void finish() {
+        var cache = active;
+        discard();
+        cache.sources.clear();
+        cache.saveScripts();
+        AfapAgent.log("DecodeCache PNG " + cache.png + " OGG " + cache.ogg);
+        AfapAgent.log("Janino preloaded=" + cache.preloaded.size() + " hits=" + cache.janinoHits
+                + " JSON hits=" + cache.json + " negativeHits=" + cache.negative);
+    }
+
+    private record Request(String path, String mod) {}
+    private static final String MISSING = new String(), NO_FILE = new String();
+
+    // StarfarerSettings$1 selects the mod. LoadingUtils consumes that selection exactly once.
+    public static void select(String path, String mod, boolean includeMods) {
+        var cache = active;
+        if (cache != null && includeMods) cache.request.set(new Request(path, mod));
+    }
+
+    public static String source(String path, MethodHandle read) throws Throwable {
+        var cache = active;
+        if (cache == null) return (String) read.invokeExact(path);
+        var key = cache.request.get();
+        cache.request.remove();
+        if (key == null || !key.path.equals(path)) return (String) read.invokeExact(path);
+        String text = cache.sources.get(key);
+        if (text == MISSING || text == NO_FILE) {
+            cache.negative.increment();
+            if (text == NO_FILE) throw new FileNotFoundException(path);
+            throw new RuntimeException(missing(path));
+        }
+        if (text != null) {
+            cache.json.increment();
+            return text;
+        }
+        try {
+            text = (String) read.invokeExact(path);
+            if (text != null) cache.sources.put(key, text);
+            return text;
+        } catch (FileNotFoundException e) {
+            if (path.equals(e.getMessage())) cache.sources.put(key, NO_FILE);
+            throw e;
+        } catch (RuntimeException e) {
+            if (e.getClass() == RuntimeException.class && missing(path).equals(e.getMessage()))
+                cache.sources.put(key, MISSING);
+            throw e;
+        }
+    }
+
+    private static String missing(String path) {
+        return "Resource [" + path + "] not found in game and mod resources.";
+    }
+
+    public static void seed(Map<String, byte[]> bytecodes) {
+        var cache = active;
+        if (cache == null) return;
+        synchronized (cache.compilers) {
+            cache.compilers.add(bytecodes);
+            try {
+                byte[] data = cache.store.decoded(cache.environment.get());
+                if (data == null) return;
+                var in = new DataInputStream(new ByteArrayInputStream(data));
+                var scripts = new HashMap<String, byte[]>();
+                while (in.available() > 0) {
+                    String name = in.readUTF();
+                    int size = in.readInt();
+                    if (size < 4 || size > in.available()) throw new IOException("Invalid Janino entry");
+                    byte[] code = in.readNBytes(size);
+                    if (ByteBuffer.wrap(code).getInt() != 0xcafebabe) throw new IOException("Invalid class");
+                    scripts.put(name, code);
+                }
+                cache.preloaded.addAll(scripts.keySet());
+                bytecodes.putAll(scripts);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException | ExecutionException e) {
+                AfapAgent.log("Janino cache miss " + e);
+            }
+        }
+    }
+
+    public static void used(Object code, String name) {
+        var cache = active;
+        if (cache != null && code != null && cache.preloaded.contains(name)) cache.janinoHits.increment();
+    }
+
+    private void saveScripts() {
+        var scripts = new TreeMap<String, byte[]>();
+        synchronized (compilers) {
+            for (var map : compilers) scripts.putAll(map);
+        }
+        if (scripts.isEmpty() || preloaded.equals(scripts.keySet())) return;
+        try {
+            var bytes = new ByteArrayOutputStream();
+            var out = new DataOutputStream(bytes);
+            for (var entry : scripts.entrySet()) {
+                out.writeUTF(entry.getKey());
+                out.writeInt(entry.getValue().length);
+                out.write(entry.getValue());
+            }
+            store.remember(environment.get(), bytes.toByteArray());
+            AfapAgent.log("Janino stored=" + scripts.size());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | ExecutionException e) {
+            AfapAgent.log("Janino cache write skipped " + e);
+        }
+    }
+
+    // On a miss this stream replays the original bytes to FR, with no second disk/zip read.
+    private static final class Decode extends ByteArrayInputStream {
+        final MediaRef key;
+        final Stats stats;
+        final Object hit;
+        final long start;
+
+        Decode(byte[] source, WarmCapture cache, Class<?> type, String channels, boolean alpha) {
+            super(source);
+            long lookup = System.nanoTime();
+            boolean audio = channels != null;
+            stats = audio ? cache.ogg : cache.png;
+            var digest = ProfileStore.sha256();
+            digest.update((byte) 1); // Decode format
+            digest.update((byte) (audio ? 2 : alpha ? 1 : 0));
+            key = new MediaRef(audio ? AUDIO : TEXTURE, HexFormat.of().formatHex(digest.digest(source)));
+            Object result = null;
+            try {
+                byte[] data = cache.store.decoded(key);
+                if (data != null) {
+                    var in = ByteBuffer.wrap(data);
+                    long nanos = in.getLong();
+                    result = type.getConstructor().newInstance();
+                    if (audio) sound(result, channels, in);
+                    else texture(result, in);
+                    stats.hits.increment();
+                    stats.saved.add(nanos - (System.nanoTime() - lookup));
+                }
+            } catch (IOException | ReflectiveOperationException | RuntimeException e) {
+                stats.corrupt.increment();
+                result = null;
+            }
+            if (result == null) stats.misses.increment();
+            hit = result;
+            start = System.nanoTime();
+        }
+
+        void save(Object value, String channels) {
+            long nanos = System.nanoTime() - start;
+            var cache = active;
+            if (cache == null || !expensive(nanos)) return;
+            try {
+                ByteBuffer data = channels == null ? texture(value, null) : sound(value, channels, null);
+                data.putLong(0, nanos);
+                if (cache.store.remember(key, data.array())) stats.stored.increment();
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                stats.corrupt.increment();
+            }
+        }
+    }
+
+    public static InputStream png(InputStream input, String mode, String path, Class<?> type) throws IOException {
+        var cache = active;
+        if (cache == null || !path.regionMatches(true, path.length() - 4, ".png", 0, 4)) return input;
+        byte[] source;
+        try (input) { source = input.readAllBytes(); }
+        if (source.length < 8 || ByteBuffer.wrap(source).getLong() != 0x89504e470d0a1a0aL)
+            return new ByteArrayInputStream(source);
+        return new Decode(source, cache, type, null, "TEXTURE_ALPHA_ADDER".equals(mode));
+    }
+
+    public static Object hit(InputStream input) { return input instanceof Decode d ? d.hit : null; }
+
+    public static void analyzed(Object value, InputStream input) {
+        if (input instanceof Decode d) d.save(value, null);
+    }
+
+    public static Object ogg(Object decoder, InputStream input, MethodHandle load, String channels) throws Throwable {
+        var cache = active;
+        if (cache == null) return load.invoke(decoder, input);
+        byte[] source;
+        try (input) { source = input.readAllBytes(); }
+        var stream = new Decode(source, cache, load.type().returnType(), channels, false);
+        if (stream.hit != null) return stream.hit;
+        Object result = load.invoke(decoder, stream);
+        stream.save(result, channels);
+        return result;
+    }
+
+    private static ByteBuffer pixels(ByteBuffer in) {
+        return ByteBuffer.allocateDirect(in.remaining()).order(ByteOrder.nativeOrder()).put(in).flip();
+    }
+
+    private static ByteBuffer texture(Object value, ByteBuffer data) throws ReflectiveOperationException {
+        boolean read = data != null;
+        Class<?> type = value.getClass();
+        Field buffer = type.getField("buffer");
+        ByteBuffer pixels = read ? null : ((ByteBuffer) buffer.get(value)).duplicate();
+        if (!read) data = ByteBuffer.allocate(8 + 8 * 4 + pixels.remaining()).position(8);
+        for (String name : List.of("imageWidth", "imageHeight", "width", "height")) {
+            Field field = type.getField(name);
+            if (read) field.setInt(value, data.getInt());
+            else data.putInt(field.getInt(value));
+        }
+        Field alpha = type.getField("hasAlpha");
+        if (read) alpha.setBoolean(value, data.getInt() != 0);
+        else data.putInt(alpha.getBoolean(value) ? 1 : 0);
+        for (String name : List.of("mean", "weighted", "median")) {
+            Field field = type.getField(name);
+            if (read) field.set(value, new Color(data.getInt(), true));
+            else data.putInt(((Color) field.get(value)).getRGB());
+        }
+        if (read) buffer.set(value, pixels(data));
+        else data.put(pixels);
+        return data;
+    }
+
+    // RC10 reuses one obfuscated name for both a ByteBuffer and an int.
+    private static ByteBuffer sound(Object value, String channels, ByteBuffer data)
+            throws ReflectiveOperationException {
+        Field pcm = null, rate = null, count = null;
+        for (Field field : value.getClass().getFields()) {
+            if (field.getType() == ByteBuffer.class) pcm = field;
+            if (field.getType() != int.class) continue;
+            if (field.getName().equals(channels)) count = field;
+            else rate = field;
+        }
+        if (data != null) {
+            count.setInt(value, data.getInt());
+            rate.setInt(value, data.getInt());
+            pcm.set(value, pixels(data));
+            return data;
+        }
+        var bytes = ((ByteBuffer) pcm.get(value)).duplicate();
+        return ByteBuffer.allocate(16 + bytes.remaining()).position(8)
+                .putInt(count.getInt(value)).putInt(rate.getInt(value)).put(bytes);
+    }
+}

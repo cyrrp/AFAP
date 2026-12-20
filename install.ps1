@@ -10,7 +10,8 @@ if (!(Test-Path -LiteralPath $jar -PathType Leaf)) { throw "Missing AFAP agent: 
 $agentArg = "-javaagent:../mods/$modFolder/agent/AFAPAgent.jar"
 $agent = if ($agentArg -match '\s') { "`"$agentArg`"" } else { $agentArg }
 $afapPattern = '^-javaagent:(?:.*[/\\])?AFAPAgent\.jar(?:=|$)'
-$depth = '-Djdk.xml.maxElementDepth=256'
+$depth = '-Djdk.xml.maxElementDepth=0'
+$legacyDepth = '-Djdk.xml.maxElementDepth=256'
 # Round-trip every original byte, including BOM, comments and non-ASCII paths.
 $encoding = [Text.Encoding]::GetEncoding(28591)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fffffff'
@@ -32,14 +33,17 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
     $line = [IO.Path]::GetFileName($path) -ne 'vmparams' -and $text.Contains($newline)
     $separator = if ($line) { $newline } else { ' ' }
     # Match whole arguments, keeping the original quote boundaries for edits.
-    $first = $fr = $map = $pp = $cp = $installed = $xml = $xmlConfig = $null
+    $first = $fr = $map = $pp = $cp = $installed = $xml = $xmlConfig = $legacy = $null
     $active = $text -replace '^\xEF\xBB\xBF', '   '
     foreach ($token in [regex]::Matches($active, '#[^\r\n]*|(?:[^\s"#]+|"[^"\r\n]*")+')) {
         $arg = $token.Value.Replace('"', '')
         if (!$arg.StartsWith('-')) { continue }
         if (!$first) { $first = $token }
         if ($arg -match $afapPattern) { $installed = $token }
-        elseif ($arg -match '^-Djdk\.xml\.maxElementDepth=') { $xml = $token }
+        elseif ($arg -match '^-Djdk\.xml\.maxElementDepth=') {
+            if ($arg -eq $legacyDepth) { $legacy = $token }
+            else { $xml = $token }
+        }
         elseif ($arg -match '^-Djava\.xml\.config\.file=') { $xmlConfig = $token }
         elseif ($arg -match '^-(?:classpath|cp|-class-path)$') { $cp = $token }
         elseif ($arg -match '^-javaagent:(?:.*[/\\])?fr\.jar(?:=|$)') { $fr = $token }
@@ -55,7 +59,9 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
             $old = $encoding.GetString([IO.File]::ReadAllBytes($original.FullName))
             # Restore the exact input unless the player has since edited it.
             if ($old -notmatch 'AFAPAgent\.jar' -and (Edit-AfapOptions $old $path $false) -ceq $text) { return $old }
-            if ($xml -and $xml.Value.Replace('"', '') -eq $depth -and $old -notmatch '-Djdk\.xml\.maxElementDepth=') {
+            $upgraded = $old -match 'AFAPAgent\.jar' -and $old.Contains($legacyDepth)
+            if ($xml -and $xml.Value.Replace('"', '') -eq $depth -and
+                    ($upgraded -or $old -notmatch '-Djdk\.xml\.maxElementDepth=')) {
                 if ($xml.Index -lt $installed.Index) { return Remove-AfapOption (Remove-AfapOption $text $installed) $xml }
                 $text = Remove-AfapOption $text $xml
             }
@@ -70,10 +76,15 @@ function Edit-AfapOptions([string]$text, [string]$path, [bool]$remove) {
     }
     $next = if ($map) { $map } else { $pp }
     if ($fr -and $next -and $fr.Index -gt $next.Index) { throw "Invalid FR agent order in $path" }
-    if ($installed) { return $text }
+    if ($installed) {
+        if (!$legacy) { return $text }
+        # The old AFAP limit overrides Mikohime's XML file even when it comes first.
+        if ($xmlConfig -or $xml) { return Remove-AfapOption $text $legacy }
+        return $text.Remove($legacy.Index, $legacy.Length).Insert($legacy.Index, $depth)
+    }
     $tokens = @($agent)
     # A system property would override the XML limits supplied by Mikohime.
-    if (!$xml -and !$xmlConfig) { $tokens += $depth }
+    if (!$xml -and !$legacy -and !$xmlConfig) { $tokens += $depth }
     $block = $tokens -join $separator
     if ($fr) { return $text.Insert($fr.Index + $fr.Length, $separator + $block) }
     if (!$first) { throw "No JVM options found in $path" }

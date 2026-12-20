@@ -64,12 +64,14 @@ try {
     Invoke-JdkTool jar '-J-XX:-UsePerfData' cfm $agent manifest.mf -C out .
     if ($Test) {
         $tests = Get-ChildItem ../src/test/java -Recurse -Filter *.java
-        Invoke-JdkTool javac @compile -cp $agent -d tests $tests.FullName
+        $json = Join-Path (Split-Path $LwjglJar) 'json.jar'
+        if (!(Test-Path -LiteralPath $json)) { $json = Join-Path (Split-Path (Split-Path $LwjglJar)) 'starsector-core\json.jar' }
+        Invoke-JdkTool javac @compile -cp "$agent;$json" -d tests $tests.FullName
         New-Item -ItemType Directory -Force tmp/game/mods,tmp/game/starsector-core | Out-Null
         '{"enabledMods":[]}' | Set-Content -Encoding ascii tmp/game/mods/enabled_mods.json
         Invoke-JdkTool java '-XX:-UsePerfData' --enable-native-access=ALL-UNNAMED "-Djava.io.tmpdir=$work\tmp" `
-            "-Dafap.gameDir=$work\tmp\game" "-Dafap.cacheDir=$work\tmp\cache" "-javaagent:$agent" -ea -cp "tests;$agent" io.github.cyrrp.afap.AfapCoreTest
-        Invoke-JdkTool java '-XX:-UsePerfData' "-Djava.io.tmpdir=$work\tmp" -ea -cp "tests;$agent" io.github.cyrrp.afap.AgentTest
+            "-Dafap.gameDir=$work\tmp\game" "-Dafap.cacheDir=$work\tmp\cache" "-javaagent:$agent" -ea -cp "tests;$agent;$json" io.github.cyrrp.afap.AfapCoreTest
+        Invoke-JdkTool java '-XX:-UsePerfData' --enable-native-access=ALL-UNNAMED "-Djava.io.tmpdir=$work\tmp" -ea -cp "tests;$agent" io.github.cyrrp.afap.AgentTest
         & "$PSScriptRoot\src\test\InstallTest.ps1"
     }
 } finally {

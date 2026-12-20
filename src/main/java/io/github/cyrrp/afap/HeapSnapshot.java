@@ -56,8 +56,7 @@ public final class HeapSnapshot {
         return switch (value) {
             case null -> false;
             case Thread t -> t != Thread.currentThread();
-            case Reference<?> ref -> !(ref instanceof WeakReference && ref.get() instanceof ClassLoader);
-            case ThreadLocal<?> _, ReferenceQueue<?> _ -> true;
+            case ThreadLocal<?> _ -> true;
             default -> value.getClass().getName().startsWith("org.lwjgl.opengl.")
                     || value.getClass().isHidden() && LambdaCollector.lookup(value.getClass()) == null;
         };
@@ -316,7 +315,8 @@ public final class HeapSnapshot {
             } else {
                 // A frozen enum's constants are graph objects. Its values() table does not exist yet.
                 Class<?> owner = value instanceof Enum<?> e ? e.getDeclaringClass() : type;
-                boolean raw = frozen.contains(owner) && !(value instanceof ClassLoader);
+                boolean raw = frozen.contains(owner) && !(value instanceof ClassLoader)
+                        && !(value instanceof Reference<?>) && !(value instanceof ReferenceQueue<?>);
                 if (!raw && SemanticCodecs.write(out, value, registry, this::id, deadline)) return;
                 Slot[] slots = layouts.get(type);
                 if (slots == null) {
@@ -352,6 +352,7 @@ public final class HeapSnapshot {
         final LoaderRegistry registry;
         final byte[] data;
         final Map<Class<?>, Slot[]> layouts = new IdentityHashMap<>();
+        final List<Integer> references = Collections.synchronizedList(new ArrayList<>());
         final List<Runnable> completions = Collections.synchronizedList(new ArrayList<>());
         final Thread main = Thread.currentThread();
         Object[] graph;
@@ -411,6 +412,7 @@ public final class HeapSnapshot {
             }
             if (offsets[0] != 0 || offsets[chunks * 2] != footer) throw new IOException("Bad heap bounds");
             parallel(chunks, true);
+            for (int id : references) SemanticCodecs.PendingReference.resolve(graph, id);
             parallel(chunks, false);
             completions.forEach(Runnable::run);
             readMaps(in);
@@ -438,6 +440,7 @@ public final class HeapSnapshot {
                             for (int i = first; i < limit; i++) {
                                 int tag = in.readInt();
                                 graph[i] = allocate(tag, in);
+                                if (graph[i] instanceof SemanticCodecs.PendingReference) references.add(i);
                                 if (tag >= 0 || graph[i] instanceof Object[]) writable[count++] = i;
                             }
                             targets[chunk] = Arrays.copyOf(writable, count);

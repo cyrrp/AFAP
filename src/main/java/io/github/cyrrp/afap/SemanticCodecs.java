@@ -6,7 +6,7 @@ import java.awt.color.ColorSpace;
 import java.awt.image.ComponentColorModel;
 import java.io.*;
 import java.lang.foreign.MemorySegment;
-import java.lang.ref.WeakReference;
+import java.lang.ref.*;
 import java.lang.reflect.*;
 import java.nio.*;
 import java.nio.file.Path;
@@ -20,8 +20,11 @@ final class SemanticCodecs {
     private static final int STRING = -10, CLASS = -11, ENUM = -12, FIELD = -13, METHOD = -14,
             LOADER = -15, WEAK_LOADER = -16, LOCALE = -17, PATH = -18, CALENDAR = -19,
             COLOR = -20, BUFFER = -21, THREAD = -22, POOL = -23, FUTURE = -24, LAZY = -25,
-            SINGLETON = -26, BOOLEAN = -27, LOGGER = -28, PATTERN = -29;
+            SINGLETON = -26, BOOLEAN = -27, LOGGER = -28, PATTERN = -29,
+            WEAK_REF = -30, SOFT_REF = -31, PHANTOM_REF = -32, QUEUE = -33;
     private static final Unsafe U = Unsafe.getUnsafe();
+
+    private static final long QUEUE_OFFSET = U.objectFieldOffset(Reference.class, "queue");
 
     private SemanticCodecs() {}
 
@@ -68,11 +71,20 @@ final class SemanticCodecs {
                 out.writeInt(LOADER);
                 out.writeInt(registry.loaderId(loader));
             }
-            case WeakReference<?> ref -> {
-                Object target = ref.get();
-                if (target != null && !(target instanceof ClassLoader)) throw new IOException("Non-loader weak reference");
-                out.writeInt(WEAK_LOADER);
-                out.writeInt(registry.loaderId((ClassLoader) target));
+            case ReferenceQueue<?> _ -> out.writeInt(QUEUE);
+            case Reference<?> ref -> {
+                Object target = ref instanceof PhantomReference<?> ? null : ref.get();
+                if (ref instanceof WeakReference<?> && target instanceof ClassLoader loader) {
+                    out.writeInt(WEAK_LOADER);
+                    out.writeInt(registry.loaderId(loader));
+                } else {
+                    out.writeInt(ref instanceof SoftReference<?> ? SOFT_REF
+                            : ref instanceof PhantomReference<?> ? PHANTOM_REF : WEAK_REF);
+                    out.writeInt(id.applyAsInt(target));
+                    // Skip the VM's inactive/enqueued sentinels. Never serialize GC links or pending events.
+                    Object queue = U.getReferenceVolatile(ref, QUEUE_OFFSET);
+                    out.writeInt(queue.getClass() == ReferenceQueue.class ? id.applyAsInt(queue) : 0);
+                }
             }
             case Locale locale -> {
                 out.writeInt(LOCALE);
@@ -206,6 +218,9 @@ final class SemanticCodecs {
             case SINGLETON -> constant(registry.resolveClass(in.readInt()).getDeclaredField(in.readUTF()));
             case LOADER -> registry.loader(in.readInt());
             case WEAK_LOADER -> new WeakReference<>(registry.loader(in.readInt()));
+            case QUEUE -> new ReferenceQueue<>();
+            case WEAK_REF, SOFT_REF, PHANTOM_REF -> new PendingReference(tag,
+                    Objects.checkIndex(in.readInt(), graph.length), Objects.checkIndex(in.readInt(), graph.length));
             case LOCALE -> Locale.forLanguageTag(in.readUTF());
             case PATH -> Path.of(in.readUTF());
             case CALENDAR -> {
@@ -263,6 +278,26 @@ final class SemanticCodecs {
             }
             default -> throw new IOException("Unknown object tag " + tag);
         };
+    }
+
+    // Targets may live in later chunks. Construct references after allocation, before fields take their identities.
+    record PendingReference(int tag, int target, int queue) {
+        @SuppressWarnings("unchecked")
+        static Object resolve(Object[] graph, int index) throws IOException {
+            if (!(graph[index] instanceof PendingReference ref)) return graph[index];
+            graph[index] = null;
+            Object target = resolve(graph, ref.target);
+            if (ref.target != 0 && target == null) throw new IOException("Cyclic reference chain");
+            if (ref.queue != 0 && !(graph[ref.queue] instanceof ReferenceQueue<?>))
+                throw new IOException("Invalid reference queue");
+            var queue = (ReferenceQueue<Object>) graph[ref.queue];
+            return graph[index] = switch (ref.tag) {
+                case WEAK_REF -> new WeakReference<>(target, queue);
+                case SOFT_REF -> new SoftReference<>(target, queue);
+                case PHANTOM_REF -> new PhantomReference<>(null, queue);
+                default -> throw new IOException("Invalid reference kind");
+            };
+        }
     }
 
     private static void member(DataOutputStream out, LoaderRegistry registry, Member member) throws IOException {

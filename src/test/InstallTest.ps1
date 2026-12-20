@@ -38,6 +38,8 @@ try {
     }
     foreach ($path in $original.Keys) {
         $text = [IO.File]::ReadAllText($path)
+        $depth = if ($original[$path].Contains('maxElementDepth=512')) { 512 } else { 0 }
+        if (!$text.Contains("-Djdk.xml.maxElementDepth=$depth")) { throw "Wrong XML depth in $path" }
         if (($text -split 'AFAPAgent.jar').Length -ne 2 -or $text -notmatch 'AFAPAgent.jar[\s\S]+StarsectorPrepatcherAgent.jar' -or
             ($text.Contains($fr) -and $text.IndexOf($fr) -gt $text.IndexOf('AFAPAgent.jar')) -or
             ($text.Contains($map) -and $text.IndexOf($map) -lt $text.IndexOf('AFAPAgent.jar')) -or
@@ -84,7 +86,23 @@ try {
         & $uninstall $root -Target Miko_Simple.txt
         if ([IO.File]::ReadAllText($miko) -cne $inputText) { throw 'Mikohime rollback failed' }
     }
-    Write-Host 'PASS player installer, agent order, idempotency, XML ownership and rollback'
+    $afap = '-javaagent:../mods/AFAP/agent/AFAPAgent.jar'
+    $legacy = '-Djdk.xml.maxElementDepth=256'
+    $zero = '-Djdk.xml.maxElementDepth=0'
+    $chain = "$fr $afap $pp"
+    foreach ($case in @(
+        @{ old="$fr $afap $legacy $pp"; next="$fr $afap $zero $pp" },
+        @{ old="$config $fr $afap $legacy $pp"; next="$config $chain" },
+        @{ old="`"$legacy`"`r`n$chain`r`n$config"; next="$chain`r`n$config" },
+        @{ old="$chain -Djdk.xml.maxElementDepth=512 # $legacy"; next="$chain -Djdk.xml.maxElementDepth=512 # $legacy" },
+        @{ old="$chain $zero"; next="$chain $zero" }
+    )) {
+        [IO.File]::WriteAllText($miko, $case.old)
+        & $install $root -Target Miko_Simple.txt
+        & $install $root -Target Miko_Simple.txt
+        if ([IO.File]::ReadAllText($miko) -cne $case.next) { throw "Broken XML upgrade from $($case.old)" }
+    }
+    Write-Host 'PASS player installer, agent order, idempotency, XML upgrade and rollback'
 } finally {
     $target = (Resolve-Path $root).Path
     if ((Split-Path $target) -ne $env:TEMP -or $target -ne $root) { throw "Unexpected test path $target" }

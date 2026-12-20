@@ -143,6 +143,11 @@ public final class LoaderRegistry {
         return id;
     }
 
+    Class<?> restoredClass(String name) throws ClassNotFoundException {
+        for (Class<?> type : types) if (name.equals(type.getName())) return type;
+        throw new ClassNotFoundException(name);
+    }
+
     public Class<?> resolveClass(int id) { return types.get(id); }
 
     private static final class Bytecode {

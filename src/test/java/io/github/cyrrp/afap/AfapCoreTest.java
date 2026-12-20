@@ -1,11 +1,14 @@
 package io.github.cyrrp.afap;
 
+import org.json.JSONObject;
+
 import java.awt.Transparency;
 import java.awt.color.ColorSpace;
 import java.awt.image.ComponentColorModel;
 import java.awt.image.DataBuffer;
 import java.io.*;
-import java.lang.ref.WeakReference;
+import java.lang.invoke.*;
+import java.lang.ref.*;
 import java.lang.reflect.*;
 import java.net.*;
 import java.nio.*;
@@ -24,7 +27,7 @@ public final class AfapCoreTest {
     private static int version;
     private static String label;
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws Throwable {
         if (!AfapCoreTest.class.desiredAssertionStatus()) throw new AssertionError("Tests require -ea");
         System.clearProperty("afap.gameDir");
         System.clearProperty("afap.cacheDir");
@@ -33,6 +36,8 @@ public final class AfapCoreTest {
         try {
             var config = fixture(dir);
             profiles(config);
+            luna(config);
+            warm(config);
             loaders(config);
             futures();
             heap(config);
@@ -95,10 +100,15 @@ public final class AfapCoreTest {
         assert fingerprint.equals(ProfileStore.fingerprint(config, FLAGS));
         Files.writeString(luna.resolve("demo.json.data"), "{\"enabled\":true}");
         String withLuna = ProfileStore.fingerprint(config, FLAGS);
-        assert !withLuna.equals(fingerprint);
+        assert withLuna.equals(fingerprint);
         Files.writeString(luna.resolve("demo.json.data"), "{\"enabled\":false}");
         String editedLuna = ProfileStore.fingerprint(config, FLAGS);
-        assert !editedLuna.equals(withLuna);
+        assert editedLuna.equals(withLuna);
+        Path agent = Files.createDirectories(config.modDir().resolve("agent")).resolve("AFAPAgent.jar");
+        Files.writeString(agent, "build 1");
+        assert withLuna.equals(ProfileStore.fingerprint(config, FLAGS));
+        Files.writeString(agent, "build 2");
+        assert withLuna.equals(ProfileStore.fingerprint(config, FLAGS));
         fingerprint = editedLuna;
         Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[]}");
         String disabled = ProfileStore.fingerprint(config);
@@ -120,7 +130,7 @@ public final class AfapCoreTest {
             } catch (IOException expected) { assert expected.getMessage().contains("lock"); }
             sound = store.putMedia(AUDIO, data);
             assert !sound.equals(texture);
-            assert Files.size(pack) < 128;
+            assert !Files.exists(pack);
             store.writeBlob("test", data);
             store.writeBlob("empty", new byte[0]);
             assert !store.published();
@@ -130,6 +140,7 @@ public final class AfapCoreTest {
             } catch (FileNotFoundException expected) { /* staging is private */ }
             store.publish();
             assert store.published() && Arrays.equals(store.readBlob("test"), data);
+            assert Files.size(pack) < 128;
             assert store.readBlob("empty").length == 0;
             Path file = config.cacheDir().resolve("profiles").resolve(fingerprint).resolve("empty.zst");
             byte[] frame = Files.readAllBytes(file);
@@ -158,12 +169,199 @@ public final class AfapCoreTest {
         try (var store = new ProfileStore(config, fingerprint)) {
             assert !store.published();
             assert texture.equals(store.putMedia(TEXTURE, data));
+            store.writeBlob("test", data);
+            store.publish();
             assert !Files.exists(pack.resolveSibling("audio.pack"));
         }
         try (var reader = new ProfileStore(config, fingerprint)) {
             assert Arrays.equals(data, reader.readMedia(texture));
         }
         System.out.println("PASS Zstd, shared packs, writer lock, atomic publish and quarantine");
+    }
+
+    public static final class Luna {
+        private static Map<String, ?> settings;
+        public static Map<String, ?> getSettings() { return settings; }
+        public static void setSettings(Map<String, ?> next) { settings = next; }
+    }
+
+    private static void luna(AfapConfig config) throws Exception {
+        Path saves = ProfileStore.savesDir(config);
+        Path dir = saves.resolve("common/LunaSettings");
+        Path demo = dir.resolve("demo.json.data"), dynamic = dir.resolve("dynamic.json.data");
+        Luna.settings = new HashMap<>(Map.of("demo", "1", "dynamic", "2"));
+        LunaTracker.loaded(Luna.class);
+        LunaTracker.loading();
+        Luna.settings.values();
+        LunaTracker.loaded(Luna.class);
+        assert Luna.settings.get("demo").equals("1");
+        assert !Luna.settings.containsKey("missing");
+        var reads = LunaTracker.stop();
+        assert reads.equals(Set.of("demo", "missing")) && Luna.settings.getClass() == HashMap.class;
+        Files.writeString(dynamic, "defaults");
+        var snapshot = LunaTracker.snapshot(saves, reads);
+        assert LunaTracker.changes(saves, snapshot).orElseThrow().isEmpty();
+        Files.writeString(dynamic, "edit");
+        assert LunaTracker.changes(saves, snapshot).orElseThrow().equals(Set.of("dynamic"));
+        Files.delete(dynamic);
+        assert LunaTracker.changes(saves, snapshot).orElseThrow().equals(Set.of("dynamic"));
+        Path missing = Files.writeString(dir.resolve("missing.json.data"), "new");
+        assert LunaTracker.changes(saves, snapshot).isEmpty();
+        Files.delete(missing);
+        Files.writeString(demo, "changed");
+        assert LunaTracker.changes(saves, snapshot).isEmpty();
+        Files.delete(demo);
+        assert LunaTracker.changes(saves, snapshot).isEmpty();
+        for (int i = 0; i < 4; i++) {
+            LunaTracker.loaded(Luna.class);
+            switch (i) {
+                case 0 -> Luna.settings.values();
+                case 1 -> Luna.settings.entrySet();
+                case 2 -> Luna.settings.keySet();
+                default -> Luna.settings.forEach((_, _) -> {});
+            }
+            assert LunaTracker.stop().equals(Set.of("*"));
+        }
+        assert LunaTracker.changes(saves, LunaTracker.snapshot(saves, Set.of("*"))).isPresent();
+        var wildcard = LunaTracker.snapshot(saves, Set.of("*"));
+        Files.writeString(dynamic, "any");
+        assert LunaTracker.changes(saves, wildcard).isEmpty();
+        System.out.println("PASS LunaSettings startup reads, iteration, defaults, add/edit/delete and hot reload");
+    }
+
+    public static final class Texture {
+        public int imageWidth = 2, imageHeight = 1, width = 2, height = 1;
+        public boolean hasAlpha = true;
+        public ByteBuffer buffer = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()).putLong(123).flip();
+        public java.awt.Color mean = java.awt.Color.GRAY, weighted = java.awt.Color.RED, median = java.awt.Color.BLUE;
+    }
+
+    public static final class Sound {
+        public int channels, freq;
+        public ByteBuffer buffer;
+    }
+
+    private static int decodes, reads;
+
+    public Sound decode(InputStream stream) throws Exception {
+        decodes++;
+        Thread.sleep(5);
+        var sound = new Sound();
+        sound.channels = 2;
+        sound.freq = 44100;
+        sound.buffer = ByteBuffer.wrap(stream.readAllBytes());
+        return sound;
+    }
+
+    private static String read(String path) {
+        reads++;
+        if (path.equals("missing")) throw new RuntimeException("Resource [missing] not found in game and mod resources.");
+        if (path.equals("transient")) throw new RuntimeException("busy");
+        return "{\"value\":1}";
+    }
+
+    private static void json() throws Throwable {
+        var handle = MethodHandles.lookup().findStatic(AfapCoreTest.class, "read",
+                MethodType.methodType(String.class, String.class));
+        for (int i = 0; i < 2; i++) {
+            WarmCapture.select("data", "demo", true);
+            String raw = WarmCapture.source("data", handle);
+            var parsed = new JSONObject(raw);
+            assert parsed.getInt("value") == 1;
+            parsed.put("value", 999);
+        }
+        assert reads == 1;
+        WarmCapture.select("data", "other", true);
+        WarmCapture.source("data", handle);
+        assert reads == 2;
+        for (String path : List.of("missing", "missing", "transient", "transient")) {
+            WarmCapture.select(path, "demo", true);
+            try {
+                WarmCapture.source(path, handle);
+                throw new AssertionError("Expected failed lookup");
+            } catch (RuntimeException expected) {
+                assert expected.getMessage().contains(path.equals("missing") ? "not found" : "busy");
+            }
+        }
+        assert reads == 5;
+        WarmCapture.finish();
+        WarmCapture.select("data", "demo", true);
+        WarmCapture.source("data", handle);
+        assert reads == 6;
+    }
+
+    private static InputStream png(String mode) throws IOException {
+        byte[] source = ByteBuffer.allocate(9).putLong(0x89504e470d0a1a0aL).array();
+        return WarmCapture.png(new ByteArrayInputStream(source), mode, "renamed.png", Texture.class);
+    }
+
+    private static void warm(AfapConfig config) throws Throwable {
+        assert !WarmCapture.expensive(1_999_999) && WarmCapture.expensive(2_000_000);
+        var decoder = new AfapCoreTest();
+        var load = MethodHandles.lookup().findVirtual(AfapCoreTest.class, "decode",
+                MethodType.methodType(Sound.class, InputStream.class));
+        byte[] code;
+        try (var in = Script.class.getResourceAsStream("AfapCoreTest$Script.class")) {
+            code = Objects.requireNonNull(in).readAllBytes();
+        }
+        var scripts = new HashMap<String, byte[]>();
+        try (var store = new ProfileStore(config, "cold")) {
+            WarmCapture.start(store, config);
+            WarmCapture.seed(scripts);
+            assert scripts.isEmpty();
+            scripts.put("script", code);
+            var input = png("normal");
+            assert WarmCapture.hit(input) == null;
+            var texture = new Texture();
+            Thread.sleep(5);
+            WarmCapture.analyzed(texture, input);
+            texture.buffer.putLong(0, 0);
+            WarmCapture.ogg(decoder, new ByteArrayInputStream(code), load, "channels");
+            json();
+            store.writeBlob("test", code);
+            store.publish();
+        }
+        try (var store = new ProfileStore(config, "warm")) {
+            WarmCapture.start(store, config);
+            var next = new HashMap<String, byte[]>();
+            WarmCapture.seed(next);
+            assert Arrays.equals(next.get("script"), code);
+            assert WarmCapture.hit(png("TEXTURE_ALPHA_ADDER")) == null;
+            var first = (Texture) WarmCapture.hit(png("normal"));
+            assert first.buffer.isDirect() && first.buffer.getLong() == 123 && first.hasAlpha;
+            first.buffer.putLong(0, 0);
+            var second = (Texture) WarmCapture.hit(png("normal"));
+            assert first != second && second.buffer.getLong() == 123 && second.median.equals(java.awt.Color.BLUE);
+            var sound = (Sound) WarmCapture.ogg(decoder, new ByteArrayInputStream(code), load, "channels");
+            assert decodes == 1 && sound.channels == 2 && sound.freq == 44100;
+            sound.buffer.put(0, (byte) 0);
+            var other = (Sound) WarmCapture.ogg(decoder, new ByteArrayInputStream(code), load, "channels");
+            assert sound != other && other.buffer.get(0) == code[0] && decodes == 1;
+            WarmCapture.finish();
+        }
+        var key = ProfileStore.scriptKey(config);
+        Path script = config.gameDir().resolve("starsector-core/demo.java");
+        Files.writeString(script, "class Demo {}");
+        assert !key.equals(ProfileStore.scriptKey(config));
+        Files.delete(script);
+        assert key.equals(ProfileStore.scriptKey(config));
+        Path fr = config.gameDir().resolve("starsector-core/fr.jar");
+        byte[] jar = Files.readAllBytes(fr);
+        Files.write(fr, new byte[]{42}, StandardOpenOption.APPEND);
+        assert !key.equals(ProfileStore.scriptKey(config));
+        Files.write(fr, jar);
+        for (String pack : List.of("textures", "audio", "janino"))
+            Files.writeString(config.cacheDir().resolve("decode/" + pack + ".pack"), "corrupt");
+        try (var store = new ProfileStore(config, "corrupt")) {
+            WarmCapture.start(store, config);
+            var next = new HashMap<String, byte[]>();
+            WarmCapture.seed(next);
+            assert next.isEmpty() && WarmCapture.hit(png("normal")) == null;
+            WarmCapture.ogg(decoder, new ByteArrayInputStream(code), load, "channels");
+            assert decodes == 2;
+            WarmCapture.finish();
+        }
+        System.out.println("PASS cross-profile PNG/OGG, Janino, corrupt fallback, JSON isolation and negative hits");
     }
 
     private static IntUnaryOperator plus(int n) { return value -> value + n; }
@@ -255,6 +453,12 @@ public final class AfapCoreTest {
         FloatBuffer floats = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer();
         ClassLoader loader = new URLClassLoader(new URL[0], GAME);
         WeakReference<ClassLoader> weakLoader = new WeakReference<>(loader);
+        ReferenceQueue<Node> queue = new ReferenceQueue<>();
+        WeakReference<Node> weakNode;
+        SoftReference<Node> softNode;
+        WeakReference<SoftReference<Node>> chain;
+        PhantomReference<Node> phantom;
+        WeakReference<Node> cleared = new WeakReference<>(null);
         IntUnaryOperator op = plus(41);
         Method method;
         Field field;
@@ -274,6 +478,10 @@ public final class AfapCoreTest {
                 if (i > 0) nodes[i - 1].next = nodes[i];
             }
             nodes[nodes.length - 1].next = nodes[0];
+            weakNode = new WeakReference<>(nodes[9999], queue);
+            softNode = new SoftReference<>(nodes[7777]);
+            chain = new WeakReference<>(softNode);
+            phantom = new PhantomReference<>(nodes[123], queue);
             hash.put(key, nodes);
             identities.put(key, hash);
             identities.put(null, key);
@@ -356,6 +564,12 @@ public final class AfapCoreTest {
             assert state.floats.isDirect() && state.floats.position() == 2 && state.floats.limit() == 5;
             assert state.floats.get(2) == 1.25f && state.floats.clear().get(7) == -99.5f;
             assert state.loader != original.loader && state.weakLoader.get() == state.loader;
+            assert state.weakNode.get() == state.nodes[9999] && state.softNode.get() == state.nodes[7777];
+            assert state.chain.get() == state.softNode && state.cleared.get() == null;
+            assert state.phantom.refersTo(null) && state.queue != original.queue && state.queue.poll() == null;
+            assert state.weakNode.enqueue() && state.queue.poll() == state.weakNode;
+            assert state.phantom.enqueue() && state.queue.poll() == state.phantom;
+            System.out.println("PASS weak/soft graph and loader references, cleared phantom and fresh queue");
             assert state.marker == Sentinel.INSTANCE && state.method.equals(original.method) && state.field.equals(original.field);
             assert state.kind == AUDIO && state.type == original.type;
             assert state.op.getClass() != original.op.getClass() && state.op.applyAsInt(1) == 42;

@@ -1,6 +1,9 @@
 package io.github.cyrrp.afap;
 
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
+import java.lang.instrument.UnmodifiableClassException;
+import java.util.Arrays;
 import java.security.ProtectionDomain;
 import java.util.Set;
 import org.objectweb.asm.*;
@@ -23,6 +26,15 @@ final class BytecodeHooks implements ClassFileTransformer {
             "glGetProgramResourceIndex", "glShaderStorageBlockBinding", "glUniform1i", "glUniform1f",
             "glUniform2f", "glUniform3f", "glUniform4f");
 
+    private static final String FR = "com/genir/renderer/overrides/loading/";
+    private static final String TEXTURE = "com/fs/graphics/TextureLoader";
+    private static final String SETTINGS = "com/fs/starfarer/settings/StarfarerSettings$1";
+    private static final String UTILS = "com/fs/starfarer/loading/LoadingUtils";
+    private static final String JANINO = FR + "MultiThreadedJaninoClassLoader";
+    private static final String LUNA = LunaTracker.LOADER.replace('.', '/');
+    private static final Set<String> TEMPORARY = Set.of(TEXTURE, SOUND, SETTINGS, UTILS, JANINO,
+            JANINO + "$JavaSourceCompiler", LUNA);
+    private Temporary temporary;
     private final boolean capture;
     private volatile Set<String> frozen;
 
@@ -72,6 +84,156 @@ final class BytecodeHooks implements ClassFileTransformer {
         } catch (Throwable failure) {
             AfapAgent.failed(new IllegalStateException("Hooking " + name, failure));
             return null;
+        }
+    }
+
+    // Retransformation reapplies the earlier FR/AFAP transformations without the startup caches.
+    void installTemporary(Instrumentation inst) {
+        temporary = new Temporary();
+        inst.addTransformer(temporary, true);
+    }
+
+    void removeTemporary(Instrumentation inst) {
+        if (temporary == null) return;
+        inst.removeTransformer(temporary);
+        temporary = null;
+        var targets = Arrays.stream(inst.getAllLoadedClasses())
+                .filter(c -> TEMPORARY.contains(c.getName().replace('.', '/')) && inst.isModifiableClass(c))
+                .toArray(Class<?>[]::new);
+        try {
+            inst.retransformClasses(targets);
+        } catch (UnmodifiableClassException | RuntimeException | LinkageError e) {
+            AfapAgent.log("disabled startup hooks in place " + e);
+        }
+    }
+
+    private static final class Temporary implements ClassFileTransformer {
+        @Override public byte[] transform(ClassLoader loader, String name, Class<?> type, ProtectionDomain domain,
+                                          byte[] bytes) {
+            if (name == null || !TEMPORARY.contains(name)) return null;
+            var node = new ClassNode();
+            new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
+            for (var method : node.methods) {
+                if (name.equals(LUNA) && method.name.equals("load") && method.desc.equals("()V")) {
+                    method.instructions.insert(call("LunaTracker", "loading", "()V"));
+                    atReturn(method, () -> {
+                        var code = new InsnList();
+                        code.add(new LdcInsnNode(Type.getObjectType(name)));
+                        code.add(call("LunaTracker", "loaded", "(Ljava/lang/Class;)V"));
+                        return code;
+                    });
+                }
+                if (name.equals(JANINO) && method.name.equals("<init>")) {
+                    atReturn(method, () -> {
+                        var code = new InsnList();
+                        code.add(new VarInsnNode(ALOAD, 0));
+                        code.add(new FieldInsnNode(GETFIELD, name, "bytecodeCache", "Ljava/util/Map;"));
+                        code.add(call("WarmCapture", "seed", "(Ljava/util/Map;)V"));
+                        return code;
+                    });
+                }
+                if (name.equals(TEXTURE) && method.name.equals("loadTextureData")
+                        && method.desc.equals("(Ljava/lang/String;Ljava/lang/String;)L" + FR + "textures/TextureData;"))
+                    texture(method);
+                if (name.equals(SOUND) && method.name.equals("loadOgg")) sound(method);
+                if (name.equals(SETTINGS) && method.name.equals("loadJSON") && Type.getArgumentCount(method.desc) == 2)
+                    json(method, true);
+                if (name.equals(UTILS) && method.desc.equals("(Ljava/lang/String;)Lorg/json/JSONObject;"))
+                    json(method, false);
+                if (name.startsWith(JANINO) && method.name.equals("getBytecode")) {
+                    for (var insn : method.instructions) {
+                        if (insn instanceof MethodInsnNode get && get.owner.equals("java/util/Map") && get.name.equals("get")) {
+                            var code = new InsnList();
+                            code.add(new InsnNode(DUP));
+                            code.add(new VarInsnNode(ALOAD, 1));
+                            code.add(call("WarmCapture", "used", "(Ljava/lang/Object;Ljava/lang/String;)V"));
+                            method.instructions.insert(get, code);
+                            break;
+                        }
+                    }
+                }
+            }
+            var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            node.accept(writer);
+            return writer.toByteArray();
+        }
+    }
+
+    private static void json(MethodNode method, boolean select) {
+        var body = method.instructions;
+        for (var insn : body.toArray()) {
+            if (!(insn instanceof MethodInsnNode read) || !read.owner.equals(UTILS)) continue;
+            if (select && read.desc.equals("(Ljava/lang/String;)Lorg/json/JSONObject;")) {
+                var code = new InsnList();
+                code.add(new InsnNode(DUP));
+                boolean scoped = method.desc.startsWith("(Ljava/lang/String;Ljava/lang/String;");
+                code.add(scoped ? new VarInsnNode(ALOAD, 2) : new InsnNode(ACONST_NULL));
+                code.add(scoped ? new InsnNode(ICONST_1) : new VarInsnNode(ILOAD, 2));
+                code.add(call("WarmCapture", "select", "(Ljava/lang/String;Ljava/lang/String;Z)V"));
+                body.insertBefore(read, code);
+            } else if (!select && read.desc.equals("(Ljava/lang/String;)Ljava/lang/String;")) {
+                body.insertBefore(read, new LdcInsnNode(new Handle(H_INVOKESTATIC, UTILS, read.name, read.desc, false)));
+                body.set(read, call("WarmCapture", "source",
+                        "(Ljava/lang/String;Ljava/lang/invoke/MethodHandle;)Ljava/lang/String;"));
+            }
+        }
+    }
+
+    private static void sound(MethodNode method) {
+        MethodInsnNode load = null;
+        for (var insn : method.instructions) {
+            if (insn instanceof MethodInsnNode invoke && invoke.owner.endsWith("$OggLoaderWrapperInterface")
+                    && invoke.name.equals("load")) load = invoke;
+            if (load == null || !(insn instanceof FieldInsnNode channels) || !channels.desc.equals("I")) continue;
+            var code = new InsnList();
+            code.add(new LdcInsnNode(new Handle(H_INVOKEINTERFACE, load.owner, load.name, load.desc, true)));
+            code.add(new LdcInsnNode(channels.name));
+            code.add(call("WarmCapture", "ogg", "(Ljava/lang/Object;Ljava/io/InputStream;Ljava/lang/invoke/MethodHandle;"
+                    + "Ljava/lang/String;)Ljava/lang/Object;"));
+            code.add(new TypeInsnNode(CHECKCAST, Type.getReturnType(load.desc).getInternalName()));
+            method.instructions.insertBefore(load, code);
+            method.instructions.remove(load);
+            return;
+        }
+    }
+
+    private static void texture(MethodNode method) {
+        // FR's merged method has already tried DDS when it constructs the buffered PNG stream.
+        var body = method.instructions;
+        var type = Type.getReturnType(method.desc);
+        FrameNode frame = null;
+        for (var insn : body.toArray()) {
+            if (insn instanceof FrameNode current) frame = current;
+            if (frame != null && insn instanceof TypeInsnNode make && make.getOpcode() == NEW
+                    && make.desc.equals("java/io/BufferedInputStream")) {
+                var code = new InsnList();
+                var miss = new LabelNode();
+                code.add(new VarInsnNode(ALOAD, 4));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new VarInsnNode(ALOAD, 2));
+                code.add(new LdcInsnNode(type));
+                code.add(call("WarmCapture", "png", "(Ljava/io/InputStream;Ljava/lang/String;Ljava/lang/String;"
+                        + "Ljava/lang/Class;)Ljava/io/InputStream;"));
+                code.add(new InsnNode(DUP));
+                code.add(new VarInsnNode(ASTORE, 4));
+                code.add(call("WarmCapture", "hit", "(Ljava/io/InputStream;)Ljava/lang/Object;"));
+                code.add(new InsnNode(DUP));
+                code.add(new JumpInsnNode(IFNULL, miss));
+                code.add(new TypeInsnNode(CHECKCAST, type.getInternalName()));
+                code.add(new InsnNode(ARETURN));
+                code.add(miss);
+                code.add(new FrameNode(F_NEW, frame.local.size(), frame.local.toArray(),
+                        1, new Object[]{"java/lang/Object"}));
+                code.add(new InsnNode(POP));
+                body.insertBefore(make, code);
+            }
+            if (insn instanceof MethodInsnNode analyze && analyze.name.equals("readAndAnalyzeImage")) {
+                var code = new InsnList();
+                code.add(new InsnNode(DUP));
+                code.add(new VarInsnNode(ALOAD, 4));
+                code.add(call("WarmCapture", "analyzed", "(Ljava/lang/Object;Ljava/io/InputStream;)V"));
+                body.insert(analyze, code);
+            }
         }
     }
 

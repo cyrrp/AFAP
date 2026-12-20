@@ -13,6 +13,16 @@ public final class AgentTest {
     private static final String LOADER = "com/fs/starfarer/loading/ResourceLoaderState";
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("publish")) {
+            Path root = Path.of(args[1]);
+            var config = new AfapConfig(root, root, root, 1, true, false, false);
+            var store = new ProfileStore(config, "shutdown");
+            store.openMedia(true);
+            store.writeBlob("test", new byte[8 * 1024 * 1024]);
+            Thread worker = AfapAgent.publish(store);
+            if (worker == Thread.currentThread()) throw new AssertionError();
+            System.exit(0);
+        }
         if (args.length > 0) {
             AfapAgent.mutating();
             AfapAgent.failed(new IOException("after commit"));
@@ -25,6 +35,7 @@ public final class AgentTest {
         assert AfapAgent.select(new AfapConfig(dir, dir, dir, 1, false, false, false), true) == PASS_THROUGH;
         assert AfapAgent.select(new AfapConfig(dir, dir, dir, 1, true, true, false), true) == CAPTURE;
 
+        shutdown(config);
         var errors = new java.io.ByteArrayOutputStream();
         var original = System.err;
         try (var stream = new java.io.PrintStream(errors)) {
@@ -46,6 +57,28 @@ public final class AgentTest {
         String output = new String(child.getInputStream().readAllBytes());
         assert child.waitFor() == 79 && output.contains("exiting 79") : output;
         System.out.println("PASS mode selection, hooks, fallback, gameplay errors and startup exit 79");
+    }
+
+    private static void shutdown(AfapConfig config) throws Exception {
+        Path dir = Files.createTempDirectory(config.cacheDir(), "exit-");
+        try {
+            var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString(),
+                    "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-Djava.io.tmpdir=" + config.cacheDir(),
+                    "-cp", System.getProperty("java.class.path"), AgentTest.class.getName(), "publish", dir.toString())
+                    .redirectErrorStream(true).start();
+            String output = new String(child.getInputStream().readAllBytes());
+            assert child.waitFor() == 0 && output.contains("published publishMs=") : output;
+            var fixture = new AfapConfig(dir, dir, dir, 1, true, false, false);
+            try (var store = new ProfileStore(fixture, "shutdown")) {
+                store.openMedia(true);
+                assert store.published() && store.readBlob("test").length == 8 * 1024 * 1024;
+            }
+        } finally {
+            try (var files = Files.walk(dir)) {
+                for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+            }
+        }
+        System.out.println("PASS asynchronous publish, immediate System.exit, shutdown wait and writer release");
     }
 
     private static void hooks() throws ReflectiveOperationException {

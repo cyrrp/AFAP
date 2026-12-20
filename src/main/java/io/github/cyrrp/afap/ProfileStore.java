@@ -24,14 +24,19 @@ import static java.nio.file.StandardOpenOption.*;
 
 /** One writer per cache. A profile becomes visible only after publish succeeds. */
 public final class ProfileStore implements AutoCloseable {
-    public enum Kind { TEXTURE, AUDIO }
+    // Bump when snapshot layout or restore semantics change. Agent builds are not profile inputs.
+    static final String FORMAT_VERSION = "afap-v2";
+    public enum Kind { TEXTURE, AUDIO, SCRIPTS }
     public record MediaRef(Kind kind, String hash) {}
     private record Slice(long offset, int length) {}
 
-    private final Path cache, profile, media;
+    private final Path profile, media, decode, cache;
     private final int level;
     private final Map<MediaRef, Slice> index = new HashMap<>();
-    private boolean dirty;
+    private final Map<String, byte[]> blobs = new LinkedHashMap<>();
+    private final Map<MediaRef, byte[]> pending = new LinkedHashMap<>();
+    private final Map<MediaRef, Slice> decoded = new HashMap<>();
+    private final Map<MediaRef, byte[]> additions = new HashMap<>();
     private Path stage;
 
     public ProfileStore(AfapConfig config, String fingerprint) throws IOException {
@@ -39,6 +44,7 @@ public final class ProfileStore implements AutoCloseable {
         level = config.compressionLevel();
         profile = cache.resolve("profiles").resolve(segment(fingerprint));
         media = cache.resolve("media");
+        decode = cache.resolve("decode");
         Files.createDirectories(profile.getParent());
         Files.createDirectories(media);
     }
@@ -63,12 +69,12 @@ public final class ProfileStore implements AutoCloseable {
         if (indexed) return;
         Path file = media.resolve("index.zst");
         try {
-            if (!Files.notExists(file)) readIndex(file);
+            if (!Files.notExists(file)) readIndex(file, index);
         } catch (IOException e) {
             if (!capture) throw e;
             Path bad = Files.createTempDirectory(Files.createDirectories(cache.resolve("quarantine")), "media-");
             for (Kind kind : Kind.values()) {
-                Path pack = packFile(kind);
+                Path pack = media.resolve(packFile(kind));
                 if (Files.exists(pack)) Files.move(pack, bad.resolve(pack.getFileName()));
             }
             Files.move(file, bad.resolve(file.getFileName()));
@@ -78,7 +84,7 @@ public final class ProfileStore implements AutoCloseable {
         indexed = true;
     }
 
-    private void readIndex(Path file) throws IOException {
+    private static void readIndex(Path file, Map<MediaRef, Slice> index) throws IOException {
         var in = ByteBuffer.wrap(unpack(Files.readAllBytes(file)));
         if (in.remaining() % 45 != 0) throw new IOException("Truncated media index");
         while (in.hasRemaining()) {
@@ -103,9 +109,9 @@ public final class ProfileStore implements AutoCloseable {
         return Files.isRegularFile(profile.resolve("ready"));
     }
 
-    public void writeBlob(String name, byte[] data) throws IOException {
-        if (stage == null) stage = Files.createTempDirectory(profile.getParent(), ".stage-");
-        Files.write(stage.resolve(segment(name) + ".zst"), pack(data));
+    // Snapshot producers transfer ownership of fresh arrays. No native state escapes to the writer.
+    public void writeBlob(String name, byte[] data) {
+        blobs.put(segment(name), data);
     }
 
     public byte[] readBlob(String name) throws IOException {
@@ -114,8 +120,20 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     public void publish() throws IOException {
-        if (stage == null) throw new IllegalStateException("No staged profile");
-        flushIndex();
+        if (blobs.isEmpty()) throw new IllegalStateException("No staged profile");
+        stage = Files.createTempDirectory(profile.getParent(), ".stage-");
+        for (var entry : blobs.entrySet())
+            Files.write(stage.resolve(entry.getKey() + ".zst"), pack(entry.getValue()));
+        blobs.clear();
+        if (!pending.isEmpty()) append(pending, index, media, level);
+        if (!additions.isEmpty()) {
+            try {
+                Files.createDirectories(decode);
+                append(additions, decoded, decode, 1);
+            } catch (IOException e) {
+                AfapAgent.log("decode cache write skipped " + e);
+            }
+        }
         Files.createFile(stage.resolve("ready"));
         if (Files.exists(profile)) quarantine(profile.getFileName().toString(), "Rebuilt");
         Files.move(stage, profile, ATOMIC_MOVE);
@@ -130,21 +148,18 @@ public final class ProfileStore implements AutoCloseable {
         Files.writeString(dest.resolve("reason.txt"), reason);
     }
 
-    private Path packFile(Kind kind) {
-        return media.resolve(kind == Kind.TEXTURE ? "textures.pack" : "audio.pack");
+    private static String packFile(Kind kind) {
+        return switch (kind) {
+            case TEXTURE -> "textures.pack";
+            case AUDIO -> "audio.pack";
+            case SCRIPTS -> "janino.pack";
+        };
     }
 
     public synchronized MediaRef putMedia(Kind kind, byte[] bytes) throws IOException {
         openMedia(true);
         var key = new MediaRef(kind, HexFormat.of().formatHex(sha256().digest(bytes)));
-        if (!index.containsKey(key)) {
-            byte[] frame = pack(bytes);
-            Path file = packFile(kind);
-            long start = Files.exists(file) ? Files.size(file) : 0;
-            Files.write(file, frame, CREATE, APPEND);
-            index.put(key, new Slice(start, frame.length));
-            dirty = true;
-        }
+        if (!index.containsKey(key)) pending.putIfAbsent(key, bytes);
         return key;
     }
 
@@ -155,35 +170,80 @@ public final class ProfileStore implements AutoCloseable {
             slice = index.get(ref);
         }
         if (slice == null) throw new IOException("Unknown media " + ref);
-        try (var file = new RandomAccessFile(packFile(ref.kind).toFile(), "r")) {
-            file.seek(slice.offset);
-            byte[] data = new byte[slice.length];
-            file.readFully(data);
-            byte[] raw = unpack(data);
-            if (!HexFormat.of().formatHex(sha256().digest(raw)).equals(ref.hash))
-                throw new IOException("Wrong media content " + ref);
-            return raw;
+        byte[] raw = read(media.resolve(packFile(ref.kind)), slice);
+        if (!HexFormat.of().formatHex(sha256().digest(raw)).equals(ref.hash))
+            throw new IOException("Wrong media content " + ref);
+        return raw;
+    }
+
+    // Decode entries share the writer lock, never the restore index. A broken entry is replaceable.
+    void openDecode() throws IOException {
+        openMedia(true);
+        Path file = decode.resolve("index.zst");
+        if (Files.exists(file)) {
+            try { readIndex(file, decoded); }
+            catch (IOException e) {
+                decoded.clear();
+                AfapAgent.log("ignoring corrupt decode index " + e);
+            }
         }
     }
 
-    private synchronized void flushIndex() throws IOException {
-        if (!dirty) return;
-        var out = ByteBuffer.allocate(index.size() * (1 + 32 + 8 + 4));
-        index.forEach((key, slice) -> out.put((byte) key.kind.ordinal()).put(HexFormat.of().parseHex(key.hash))
+    byte[] decoded(MediaRef key) throws IOException {
+        synchronized (this) {
+            byte[] recent = additions.get(key);
+            if (recent != null) return recent;
+        }
+        Slice slice = decoded.get(key);
+        if (slice == null) return null;
+        return read(decode.resolve(packFile(key.kind)), slice);
+    }
+
+    synchronized boolean remember(MediaRef key, byte[] bytes) {
+        if (writer == null) throw new IllegalStateException("Missing cache lock");
+        return additions.putIfAbsent(key, bytes) == null;
+    }
+
+    private static byte[] read(Path path, Slice slice) throws IOException {
+        try (var file = new RandomAccessFile(path.toFile(), "r")) {
+            if (slice.offset > file.length() - slice.length) throw new IOException("Truncated pack");
+            file.seek(slice.offset);
+            byte[] data = new byte[slice.length];
+            file.readFully(data);
+            return unpack(data);
+        }
+    }
+
+    private static void append(Map<MediaRef, byte[]> entries, Map<MediaRef, Slice> target, Path dir, int compression)
+            throws IOException {
+        for (Kind kind : Kind.values()) {
+            if (entries.keySet().stream().noneMatch(key -> key.kind == kind)) continue;
+            Path path = dir.resolve(packFile(kind));
+            try (var file = Files.newOutputStream(path, CREATE, APPEND)) {
+                long offset = Files.size(path);
+                for (var it = entries.entrySet().iterator(); it.hasNext();) {
+                    var entry = it.next();
+                    if (entry.getKey().kind != kind) continue;
+                    byte[] frame = pack(entry.getValue(), compression);
+                    file.write(frame);
+                    target.put(entry.getKey(), new Slice(offset, frame.length));
+                    offset += frame.length;
+                    it.remove();
+                }
+            }
+        }
+        var out = ByteBuffer.allocate(target.size() * 45);
+        target.forEach((key, slice) -> out.put((byte) key.kind.ordinal()).put(HexFormat.of().parseHex(key.hash))
                 .putLong(slice.offset).putInt(slice.length));
-        Path temp = Files.createTempFile(media, "index-", ".tmp");
-        Files.write(temp, pack(out.array()));
-        Files.move(temp, media.resolve("index.zst"), ATOMIC_MOVE, REPLACE_EXISTING);
-        dirty = false;
+        Path temp = Files.createTempFile(dir, "index-", ".tmp");
+        Files.write(temp, pack(out.array(), compression));
+        Files.move(temp, dir.resolve("index.zst"), ATOMIC_MOVE, REPLACE_EXISTING);
     }
 
     @Override public synchronized void close() throws IOException {
         if (writer != null) {
-            try { flushIndex(); }
-            finally {
-                writer.close();
-                writer = null;
-            }
+            writer.close();
+            writer = null;
         }
         if (stage != null) {
             try (var files = Files.list(stage)) {
@@ -244,7 +304,9 @@ public final class ProfileStore implements AutoCloseable {
         }
     }
 
-    private byte[] pack(byte[] data) throws IOException {
+    private byte[] pack(byte[] data) throws IOException { return pack(data, level); }
+
+    private static byte[] pack(byte[] data, int level) throws IOException {
         int capacity = Math.toIntExact((long) Zstd.call(Zstd.BOUND, (long) data.length));
         byte[] frame = new byte[capacity];
         // Standard Zstd frame with embedded content length and checksum.
@@ -277,47 +339,20 @@ public final class ProfileStore implements AutoCloseable {
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.isDirectory(miko)) scans.add(scan(miko, 1, cache));
         String enabled = Files.readString(enabledFile);
-        var array = ENABLED.matcher(enabled);
-        if (!array.find()) throw new IOException("Missing enabledMods");
-        Set<String> wanted = new HashSet<>();
-        Set<String> found = new HashSet<>();
-        STRING.matcher(array.group(1)).results().forEach(m -> wanted.add(m.group(1)));
-        try (var entries = Files.newDirectoryStream(mods)) {
-            for (Path dir : entries) {
-                Path info = dir.resolve("mod_info.json");
-                if (!Files.isRegularFile(info)) continue;
-                var id = MOD_ID.matcher(new String(Files.readAllBytes(info), StandardCharsets.UTF_8));
-                if (id.find() && wanted.contains(id.group(1))) {
-                    found.add(id.group(1));
-                    scans.add(scan(dir, 3, cache));
-                }
-            }
-        }
-        wanted.removeAll(found);
-        if (!wanted.isEmpty()) throw new IOException("Missing enabled mods " + wanted);
+        for (Path dir : enabledMods(config, enabled)) scans.add(scan(dir, 3, cache));
         var digest = sha256();
+        add(digest, FORMAT_VERSION);
         add(digest, Runtime.version().toString());
         add(digest, config.gameDir().toString());
         if (flags == null) flags = List.of(VM.getRuntimeArguments());
         for (String flag : flags) add(digest, flag.strip().replace('\\', '/'));
         add(digest, enabled);
         for (Path file : List.of(config.modDir().resolve("afap.properties"),
-                config.modDir().resolve("agent/AFAPAgent.jar"), config.gameDir().resolve("Miko_Simple.txt"),
+                config.gameDir().resolve("Miko_Simple.txt"),
                 core.resolve("Miko_Simple.txt"),
                 core.resolve("vmparams"), core.resolve("fr.vmparams"))) {
             add(digest, file.getFileName().toString());
             if (Files.exists(file)) digest.update(Files.readAllBytes(file));
-        }
-        Path luna = savesDir(config, core, flags).resolve("common").resolve("LunaSettings");
-        if (Files.isDirectory(luna)) {
-            List<Path> files;
-            try (var stream = Files.walk(luna)) {
-                files = stream.filter(Files::isRegularFile).sorted().toList();
-            }
-            for (Path file : files) {
-                add(digest, "LunaSettings/" + luna.relativize(file).toString().replace('\\', '/'));
-                digest.update(Files.readAllBytes(file));
-            }
         }
         try {
             for (var scan : scans) digest.update(scan.join());
@@ -327,16 +362,66 @@ public final class ProfileStore implements AutoCloseable {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static Path savesDir(AfapConfig config, Path core, List<String> flags) {
-        String prefix = "-Dcom.fs.starfarer.settings.paths.saves=";
-        for (String flag : flags) {
-            String trimmed = flag.strip();
-            if (trimmed.startsWith(prefix)) {
-                String value = trimmed.substring(prefix.length()).replace("\"", "");
-                if (!value.isBlank()) return core.resolve(value).normalize();
+    private static List<Path> enabledMods(AfapConfig config, String enabled) throws IOException {
+        Path mods = config.gameDir().resolve("mods");
+        var array = ENABLED.matcher(enabled);
+        if (!array.find()) throw new IOException("Missing enabledMods");
+        Set<String> wanted = new LinkedHashSet<>();
+        var found = new HashMap<String, List<Path>>();
+        STRING.matcher(array.group(1)).results().forEach(m -> wanted.add(m.group(1)));
+        try (var entries = Files.newDirectoryStream(mods)) {
+            for (Path dir : entries) {
+                Path info = dir.resolve("mod_info.json");
+                if (!Files.isRegularFile(info)) continue;
+                var id = MOD_ID.matcher(new String(Files.readAllBytes(info), StandardCharsets.UTF_8));
+                if (id.find() && wanted.contains(id.group(1))) {
+                    found.computeIfAbsent(id.group(1), _ -> new ArrayList<>()).add(dir);
+                }
             }
         }
-        return config.gameDir().resolve("saves");
+        var roots = new ArrayList<Path>();
+        for (String id : wanted) {
+            if (!found.containsKey(id)) throw new IOException("Missing enabled mod " + id);
+            for (Path dir : found.get(id)) if (!dir.equals(config.modDir())) roots.add(dir);
+        }
+        return roots;
+    }
+
+    // Capture only. Hash entire jars (including scripts, headers and manifests) in resolution order.
+    static MediaRef scriptKey(AfapConfig config) throws IOException {
+        var digest = sha256();
+        add(digest, "janino-1");
+        add(digest, Runtime.version().toString());
+        add(digest, System.getProperty("java.class.path"));
+        String enabled = Files.readString(config.gameDir().resolve("mods/enabled_mods.json"));
+        add(digest, enabled);
+        var roots = new ArrayList<Path>();
+        roots.add(config.gameDir().resolve("starsector-core"));
+        Path miko = config.gameDir().resolve("mikohime");
+        if (Files.exists(miko)) roots.add(miko);
+        roots.addAll(enabledMods(config, enabled));
+        byte[] buffer = new byte[65536];
+        for (Path root : roots) {
+            try (var paths = Files.walk(root)) {
+                for (Path path : paths.filter(p -> {
+                    String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                    return name.endsWith(".jar") || name.endsWith(".java") || name.equals("mod_info.json");
+                }).sorted().toList()) {
+                    add(digest, path.toString());
+                    add(digest, Long.toString(Files.size(path)));
+                    try (var in = Files.newInputStream(path)) {
+                        for (int n; (n = in.read(buffer)) != -1;) digest.update(buffer, 0, n);
+                    }
+                }
+            }
+        }
+        return new MediaRef(Kind.SCRIPTS, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    static Path savesDir(AfapConfig config) {
+        String path = System.getProperty("com.fs.starfarer.settings.paths.saves", "");
+        return path.isBlank() ? config.gameDir().resolve("saves")
+                : config.gameDir().resolve("starsector-core").resolve(path).normalize();
     }
 
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip) {
@@ -389,7 +474,7 @@ public final class ProfileStore implements AutoCloseable {
         digest.update((byte) 0);
     }
 
-    private static MessageDigest sha256() {
+    static MessageDigest sha256() {
         try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
     }
