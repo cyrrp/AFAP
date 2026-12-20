@@ -11,6 +11,8 @@ import java.lang.instrument.*;
 import java.lang.invoke.MethodHandles.Lookup;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.security.*;
@@ -24,11 +26,12 @@ import static java.lang.invoke.MethodHandles.Lookup.ClassOption.*;
 public final class LoaderRegistry {
     private static final String JANINO = "com.genir.renderer.overrides.loading.MultiThreadedJaninoClassLoader";
     private static final String SCRIPTS = "com.fs.starfarer.loading.scripts.ScriptClassLoader";
-    private static final int MAGIC = 0x41464c01;
+    private static final int MAGIC = 0x41464c02;
     private static final Map<ClassLoader, Map<String, byte[]>> definitions = new WeakHashMap<>();
     private static volatile boolean recording;
 
     private final List<ClassLoader> loaders = new ArrayList<>();
+    private final Set<ClassLoader> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
     private final List<Class<?>> types = new ArrayList<>();
     private final Map<Class<?>, Integer> ids = new IdentityHashMap<>();
     private final Map<URL, ProtectionDomain> domains = new HashMap<>();
@@ -46,7 +49,7 @@ public final class LoaderRegistry {
         var mod = LoaderRegistry.class.getModule();
         instrumentation.redefineModule(Object.class.getModule(), Set.of(),
                 Map.of("jdk.internal.misc", Set.of(mod)),
-                Map.of("jdk.internal.reflect", Set.of(mod)), Set.of(), Map.of());
+                Map.of("jdk.internal.reflect", Set.of(mod), "java.lang", Set.of(mod)), Set.of(), Map.of());
     }
 
     static void installLambdaCapture(Instrumentation instrumentation, boolean capture) throws Exception {
@@ -123,10 +126,33 @@ public final class LoaderRegistry {
 
     int loaderId(ClassLoader loader) {
         for (int i = 0; i < loaders.size(); i++) if (loaders.get(i) == loader) return i;
-        loaderId(loader.getParent());
-        loaderId(loader.getClass().getClassLoader());
-        loaders.add(loader);
-        return loaders.size() - 1;
+        if (!visiting.add(loader)) return -1;
+        try {
+            loaderId(loader.getParent());
+            loaderId(loader.getClass().getClassLoader());
+            if (loader instanceof URLClassLoader && loader.getClass() != URLClassLoader.class) {
+                Unsafe u = Unsafe.getUnsafe();
+                for (Field field : loaderFields(loader.getClass())) {
+                    var child = (ClassLoader) u.getReference(loader, u.objectFieldOffset(field));
+                    if (child != null) loaderId(child);
+                }
+            }
+            loaders.add(loader);
+            return loaders.size() - 1;
+        } finally {
+            visiting.remove(loader);
+        }
+    }
+
+    private static List<Field> loaderFields(Class<?> type) {
+        var result = new ArrayList<Field>();
+        for (Class<?> owner = type; owner != null && owner != URLClassLoader.class; owner = owner.getSuperclass()) {
+            for (Field field : owner.getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers()) && ClassLoader.class.isAssignableFrom(field.getType()))
+                    result.add(field);
+            }
+        }
+        return result;
     }
 
     ClassLoader loader(int id) { return loaders.get(id); }
@@ -140,6 +166,14 @@ public final class LoaderRegistry {
             Object[] proxy = LambdaCollector.lookup(type);
             if (proxy == null) throw new IllegalArgumentException("Uncaptured hidden class " + type);
             classId((Class<?>) proxy[0]);
+        }
+        if (!type.isPrimitive()) {
+            if (type.isArray()) classId(type.getComponentType());
+            else {
+                Class<?> sup = type.getSuperclass();
+                if (sup != null) classId(sup);
+                for (Class<?> iface : type.getInterfaces()) classId(iface);
+            }
         }
         loaderId(type.getClassLoader());
         int id = types.size();
@@ -194,6 +228,23 @@ public final class LoaderRegistry {
             if (loader instanceof URLClassLoader urls) {
                 out.writeInt(urls.getURLs().length);
                 for (URL url : urls.getURLs()) out.writeUTF(url.toExternalForm());
+                var refs = new ArrayList<Map.Entry<Field, Integer>>();
+                if (loader.getClass() != URLClassLoader.class) {
+                    Unsafe u = Unsafe.getUnsafe();
+                    for (Field field : loaderFields(loader.getClass())) {
+                        var child = (ClassLoader) u.getReference(loader, u.objectFieldOffset(field));
+                        if (child != null) {
+                            int childId = loaderId(child);
+                            if (childId >= 0 && childId < i) refs.add(Map.entry(field, childId));
+                        }
+                    }
+                }
+                out.writeInt(refs.size());
+                for (var ref : refs) {
+                    out.writeUTF(ref.getKey().getDeclaringClass().getName());
+                    out.writeUTF(ref.getKey().getName());
+                    out.writeInt(ref.getValue());
+                }
             } else if (name.equals(JANINO)) {
                 var cache = scripts(loader);
                 out.writeInt(cache.size());
@@ -287,6 +338,21 @@ public final class LoaderRegistry {
                 var urls = new URL[in.readInt()];
                 for (int j = 0; j < urls.length; j++) urls[j] = url(in.readUTF());
                 result = newUrlLoader(type.asSubclass(URLClassLoader.class), urls, parent);
+                Unsafe u = Unsafe.getUnsafe();
+                for (int j = in.readInt(); j > 0; j--) {
+                    String owner = in.readUTF();
+                    String fieldName = in.readUTF();
+                    ClassLoader child = loader(in.readInt());
+                    Field target = null;
+                    for (Field field : loaderFields(type)) {
+                        if (field.getDeclaringClass().getName().equals(owner) && field.getName().equals(fieldName)) {
+                            target = field;
+                            break;
+                        }
+                    }
+                    if (target == null) throw new IOException("Missing loader field " + owner + "." + fieldName);
+                    u.putReference(result, u.objectFieldOffset(target), child);
+                }
             } else if (name.equals(SCRIPTS) || name.equals(JANINO)) {
                 result = type.asSubclass(ClassLoader.class).getConstructor(ClassLoader.class).newInstance(parent);
                 if (name.equals(JANINO)) {
@@ -320,18 +386,34 @@ public final class LoaderRegistry {
         return (Lookup) u.getReference(u.staticFieldBase(field), u.staticFieldOffset(field));
     }
 
+    private static volatile Method findLoaded;
+
+    private static Class<?> findLoaded(ClassLoader loader, String name) throws ReflectiveOperationException {
+        Method m = findLoaded;
+        if (m == null) {
+            m = ClassLoader.class.getDeclaredMethod("findLoadedClass", String.class);
+            m.setAccessible(true);
+            findLoaded = m;
+        }
+        return (Class<?>) m.invoke(loader, name);
+    }
+
     public synchronized Class<?> defineOrLoad(ClassLoader loader, String name, byte[] code, URL source)
             throws ClassNotFoundException {
         Class<?> primitive = Class.forPrimitiveName(name);
         if (primitive != null) return primitive;
-        try {
-            return Class.forName(name, false, loader);
-        } catch (ClassNotFoundException missing) {
-            if (code == null) throw missing;
+        if (code != null) {
+            try {
+                Class<?> existing = findLoaded(loader, name);
+                if (existing != null) return existing;
+            } catch (ReflectiveOperationException e) {
+                throw new ClassNotFoundException(name, e);
+            }
             remember(loader, name, code);
             var domain = domains.computeIfAbsent(source,
                     url -> new ProtectionDomain(new CodeSource(url, (Certificate[]) null), null));
             return Unsafe.getUnsafe().defineClass(name, code, 0, code.length, loader, domain);
         }
+        return Class.forName(name, false, loader);
     }
 }

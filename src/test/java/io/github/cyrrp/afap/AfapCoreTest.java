@@ -606,6 +606,19 @@ public final class AfapCoreTest {
 
     private static URLClassLoader customLoaderRoot;
 
+    public static final class CustomCoreLoader extends URLClassLoader {
+        private final Map<String, Class<?>> cache = new LinkedHashMap<>();
+
+        public CustomCoreLoader() throws MalformedURLException {
+            super(new URL[]{Path.of(".").toUri().toURL()}, ClassLoader.getSystemClassLoader());
+        }
+
+        @Override public Class<?> loadClass(String name) throws ClassNotFoundException {
+            Class<?> cached = cache.get(name);
+            return cached != null ? cached : super.loadClass(name);
+        }
+    }
+
     private static final class CustomBootstrapLoader extends URLClassLoader {
         static int ctorCalls;
         private final URLClassLoader asmLoader;
@@ -613,18 +626,35 @@ public final class AfapCoreTest {
         private final int marker;
 
         CustomBootstrapLoader() throws MalformedURLException {
-            super(new URL[]{Path.of(".").toUri().toURL()}, GAME);
+            super(new URL[]{AfapCoreTest.class.getProtectionDomain().getCodeSource().getLocation()}, GAME);
             ctorCalls++;
             this.asmLoader = new URLClassLoader(new URL[0], ClassLoader.getPlatformClassLoader());
             this.cache = new LinkedHashMap<>();
             this.cache.put("a", "b");
             this.marker = 42;
         }
+
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            try {
+                return asmLoader.loadClass(name);
+            } catch (ClassNotFoundException ignored) {
+                if (name.equals(CustomCoreLoader.class.getName())) {
+                    Class<?> found = findLoadedClass(name);
+                    if (found == null) found = findClass(name);
+                    if (resolve) resolveClass(found);
+                    return found;
+                }
+                return super.loadClass(name, resolve);
+            }
+        }
     }
 
     private static void customUrlLoaders(AfapConfig config) throws Exception {
         CustomBootstrapLoader.ctorCalls = 0;
-        var original = new CustomBootstrapLoader();
+        var bootstrap = new CustomBootstrapLoader();
+        Class<?> coreType = Class.forName(CustomCoreLoader.class.getName(), true, bootstrap);
+        assert coreType.getClassLoader() == bootstrap;
+        var original = (URLClassLoader) coreType.getDeclaredConstructor().newInstance();
         customLoaderRoot = original;
         Field[] roots = {root("customLoaderRoot")};
         try (var store = new ProfileStore(config, "custom-loader")) {
@@ -636,21 +666,26 @@ public final class AfapCoreTest {
             HeapSnapshot.restore(store, registry, roots);
             assert CustomBootstrapLoader.ctorCalls == beforeRestore;
             assert customLoaderRoot != null && customLoaderRoot != original;
-            assert customLoaderRoot.getClass() == CustomBootstrapLoader.class;
-            assert Arrays.equals(customLoaderRoot.getURLs(), original.getURLs());
-            assert customLoaderRoot.getParent() == GAME;
-            var restored = (CustomBootstrapLoader) customLoaderRoot;
-            assert restored.asmLoader != null && restored.asmLoader != original.asmLoader;
-            assert restored.asmLoader.getParent() == ClassLoader.getPlatformClassLoader();
-            assert restored.cache != null && restored.cache.equals(Map.of("a", "b"));
-            assert restored.marker == 42;
-            System.out.println("PASS custom URLClassLoader subclass without (URL[], ClassLoader) ctor and with fields");
+            assert customLoaderRoot.getClass().getName().equals(CustomCoreLoader.class.getName());
+            assert customLoaderRoot.getClass().getClassLoader() instanceof CustomBootstrapLoader;
+            var restoredBootstrap = (CustomBootstrapLoader) customLoaderRoot.getClass().getClassLoader();
+            assert restoredBootstrap != bootstrap;
+            assert restoredBootstrap.asmLoader != null && restoredBootstrap.asmLoader != bootstrap.asmLoader;
+            assert restoredBootstrap.cache != null && restoredBootstrap.cache.equals(Map.of("a", "b"));
+            assert restoredBootstrap.marker == 42;
+            // Verify restored CoreLoader can load classes without NPE (cache is restored).
+            assert customLoaderRoot.loadClass(String.class.getName()) == String.class;
+            System.out.println("PASS custom URLClassLoader chain (BootstrapLoader -> asmLoader -> CoreLoader)");
         } finally {
-            original.asmLoader.close();
             original.close();
-            if (customLoaderRoot instanceof CustomBootstrapLoader restored) {
-                if (restored.asmLoader != null) restored.asmLoader.close();
-                restored.close();
+            bootstrap.asmLoader.close();
+            bootstrap.close();
+            if (customLoaderRoot != null) {
+                if (customLoaderRoot.getClass().getClassLoader() instanceof CustomBootstrapLoader b) {
+                    if (b.asmLoader != null) b.asmLoader.close();
+                    b.close();
+                }
+                customLoaderRoot.close();
             }
             customLoaderRoot = null;
         }
