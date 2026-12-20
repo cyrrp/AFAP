@@ -1,0 +1,273 @@
+package io.github.cyrrp.afap;
+
+import com.fs.starfarer.api.*;
+import patchlib.agent.AgentMain;
+import patchlib.agent.context.util.PatchTransientDataStore;
+import patchlib.agent.log.LogBuffer;
+import patchlib.agent.patch.*;
+import patchlib.api.PatchLib;
+import patchlib.api.query.ClassQuery;
+
+import java.io.IOException;
+import java.lang.instrument.Instrumentation;
+import java.lang.reflect.*;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.JarFile;
+
+/** Independent JVMs with the released mod, its bundled tests and real Instrumentation. No game entry point. */
+public final class PatchLibTest {
+    private static Path game;
+    private static Path mod;
+    private static final String KNOWN = "fixture.Fixture$Known", LATE = "fixture.Fixture$Late";
+    private static final String HANDLER = "fixture.Fixture$Hooks";
+    private static final ClassLoader SYSTEM = ClassLoader.getSystemClassLoader();
+    private static Object root;
+
+    public static final class SystemTarget {
+        public static int value() { return 7; }
+    }
+
+    private static Object field(Class<?> owner, Object target, String name) throws Exception {
+        Field field = owner.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    private static Object agent(String name) throws Exception {
+        return field(AfapAgent.class, null, name);
+    }
+
+    private static int count(String name) throws Exception {
+        var bridge = field(PatchLibBridge.class, null, "active");
+        return ((AtomicInteger) field(PatchLibBridge.class, bridge, name)).get();
+    }
+
+    private static final class Settings implements InvocationHandler {
+        @Override public Object invoke(Object proxy, Method method, Object[] args) {
+            return switch (method.getName()) {
+                case "getName", "getId" -> "patchlib";
+                case "getVersion" -> "1.1.2";
+                case "getPath" -> mod.toString();
+                case "getJars" -> List.of("jars/PatchLib.jar", "fixture.jar");
+                case "getEnabledModsCopy" -> List.of(proxy);
+                case "getModSpec", "getModManager" -> proxy;
+                case "getScriptClassLoader" -> null;
+                case "hashCode" -> System.identityHashCode(proxy);
+                case "equals" -> proxy == args[0];
+                case "toString" -> "fixture";
+                default -> throw new AssertionError(method);
+            };
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        String mode = args[0];
+        if (mode.equals("run")) {
+            run(Path.of(args[1]), Path.of(args[2]));
+            return;
+        }
+        game = Path.of(System.getProperty("afap.gameDir"));
+        mod = game.resolve("mods/PatchLib");
+        if (mode.equals("disabled")) {
+            assert agent("mode") == AfapAgent.Mode.CAPTURE;
+            assert field(PatchLibBridge.class, null, "active") == null;
+            return;
+        }
+        if (!mode.equals("capture") && !mode.equals("restore") && !mode.equals("collision")) {
+            assert !AfapAgent.isActive();
+            assert mode.equals("orphan") == (System.getProperty("PatchLib_AgentAttached") != null);
+            var log = Files.readString(Path.of(args[1]));
+            assert log.contains("PASS_THROUGH") && log.contains("PatchLib") : log;
+            if (mode.equals("corrupt")) assert log.contains("quarantined") : log;
+            return;
+        }
+
+        boolean capture = mode.equals("capture");
+        assert agent("mode") == (capture ? AfapAgent.Mode.CAPTURE : AfapAgent.Mode.RESTORE);
+        var inst = (Instrumentation) agent("instrumentation");
+        var store = (ProfileStore) agent("store");
+        var hooks = (BytecodeHooks) agent("hooks");
+        assert SystemTarget.value() == 7;
+        Global.setSettings((SettingsAPI) Proxy.newProxyInstance(SYSTEM,
+                new Class<?>[]{SettingsAPI.class, ModManagerAPI.class, ModSpecAPI.class}, new Settings()));
+
+        if (capture) {
+            inst.appendToSystemClassLoaderSearch(new JarFile(mod.resolve("jars/PatchLibAgent.jar").toFile()));
+            AgentMain.agentmain("", inst);
+            try (store; var loader = new URLClassLoader(new URL[]{
+                    mod.resolve("jars/PatchLib.jar").toUri().toURL(), mod.resolve("fixture.jar").toUri().toURL()}, SYSTEM)) {
+                var before = HeapSnapshot.initialized(inst);
+                var plugin = loader.loadClass("patchlib.PatchLibModPlugin");
+                plugin.getMethod("onApplicationLoad").invoke(plugin.getConstructor().newInstance());
+                checkLog(true);
+                assert SystemTarget.value() == 8;
+                assert !HeapSnapshot.initialized(inst).contains(plugin);
+                var known = loader.loadClass(KNOWN);
+                assert value(known) == 42;
+                PatchLib.disablePatch(loader.loadClass(HANDLER));
+                assert value(loader.loadClass(KNOWN)) == 40;
+                reject(store, inst);
+                reject(store, field(AgentMain.class, null, "classScanner"));
+                WarmCapture.finish();
+                hooks.removeTemporary(inst);
+                Object owner = new Object();
+                PatchTransientDataStore.getOrCreate(owner).put("key", "value");
+                var state = known.getField("state");
+                state.set(null, owner);
+                try {
+                    HeapSnapshot.capture(store, inst, before);
+                    throw new AssertionError("Lost Context.getData state");
+                } catch (IOException expected) {
+                    assert expected.getMessage().contains("Context.getData") : expected;
+                }
+                state.set(null, PatchLib.scan(ClassQuery.create().typeName(KNOWN).build()).getFirst());
+                HeapSnapshot.capture(store, inst, before);
+                store.writeBlob("luna", LunaTracker.snapshot(game.resolve("saves"), Set.of()));
+                store.writeBlob("audio", new byte[0]);
+                store.writeBlob("gpu", new byte[0]);
+                store.publish();
+                var frozen = HeapSnapshot.frozen(store);
+                assert frozen.stream().noneMatch(n -> n.startsWith("patchlib/"));
+                assert frozen.contains(KNOWN.replace('.', '/'));
+                assert count("live") > 5;
+            }
+        } else {
+            assert "true".equals(System.getProperty("PatchLib_AgentAttached"));
+            var registry = LoaderRegistry.restore(store, SYSTEM);
+            HeapSnapshot.restore(store.readBlob("heap"), registry);
+            PatchLibBridge.restore(registry);
+            checkLog(false);
+            PatchLibBridge.verify();
+            hooks.finishRestore();
+            var known = registry.restoredClass(KNOWN);
+            var loader = known.getClassLoader();
+            assert loader != SYSTEM;
+            assert SystemTarget.value() == 8;
+            assert count("hits") == 7 : count("hits"); // Six PatchLib targets and a preloaded system class
+            assert count("live") == 1 : count("live"); // Known has a frozen <clinit>
+            assert count("retransformed") >= 2;
+            inst.retransformClasses(SystemTarget.class);
+            assert count("hits") == 8 && SystemTarget.value() == 8;
+            var handler = loader.loadClass(HANDLER);
+            assert !PatchLib.isPatchEnabled(handler) && value(known) == 40;
+            PatchLib.enablePatch(handler);
+            assert value(known) == 42;
+            inst.retransformClasses(known);
+            assert value(known) == 42;
+            assert Arrays.stream(inst.getAllLoadedClasses()).noneMatch(c -> c.getName().equals(LATE));
+            var query = ClassQuery.create().typeName(KNOWN).build();
+            var scanned = PatchLib.scan(query).getFirst();
+            assert scanned.type() == known && scanned.equals(known.getField("state").get(null));
+            AgentMain.releaseScanData();
+            int live = count("live");
+            assert value(loader.loadClass(LATE)) == 52;
+            assert count("live") > live;
+            var spec = PatchSiteRegistry.getHandlers().stream().filter(s -> s.handlerClassName().equals(HANDLER))
+                    .findFirst().orElseThrow();
+            assert PatchSiteRegistry.getSites(spec).size() == 2;
+            assert PatchedClassRegistry.getPatches(KNOWN, "value").size() == 1;
+            assert PatchedClassRegistry.getPatches(LATE, "value").size() == 1;
+            PatchLib.togglePatch(handler);
+            assert value(known) == 40 && value(loader.loadClass(LATE)) == 50;
+            if (mode.equals("collision")) {
+                try (var other = new URLClassLoader(new URL[]{mod.resolve("fixture.jar").toUri().toURL()}, SYSTEM)) {
+                    other.loadClass(KNOWN);
+                    throw new AssertionError("Reused sites across class loaders");
+                } catch (ClassFormatError expected) {
+                    assert !store.published();
+                }
+            }
+        }
+        System.out.println("PASS PatchLib " + mode + " on " + Runtime.version());
+    }
+
+    private static void checkLog(boolean capture) {
+        var messages = LogBuffer.PATCHLIB.getEntriesAfter(-1).stream().map(LogBuffer.Entry::text).toList();
+        assert messages.stream().anyMatch(s -> s.contains("20/20 tests")) : messages;
+        assert messages.stream().anyMatch(s -> s.contains("Starting class discovery")) == capture;
+        assert messages.stream().anyMatch(s -> s.contains("Starting patch discovery")) == capture;
+        assert messages.stream().anyMatch(s -> s.contains("Build subtype index")) == capture;
+    }
+
+    private static void run(Path release, Path agent) throws Exception {
+        game = Files.createTempDirectory("afap-patchlib-");
+        try {
+            Files.createDirectory(game.resolve("starsector-core"));
+            mod = game.resolve("mods/PatchLib");
+            Files.createDirectories(mod.resolve("jars"));
+            for (String file : List.of("mod_info.json", "jars/PatchLibAgent.jar", "jars/PatchLib.jar"))
+                Files.copy(release.resolve(file), mod.resolve(file));
+            Files.copy(Path.of("fixture.jar"), mod.resolve("fixture.jar"));
+            Path enabled = game.resolve("mods/enabled_mods.json");
+            Files.writeString(enabled, "{\"enabledMods\":[]}");
+            child(agent, "disabled", "CAPTURE preflightMs");
+            child(agent, "orphan", "Unexpected PatchLib runtime");
+            Files.writeString(enabled, "{\"enabledMods\":[\"patchlib\"]}");
+            child(agent, "capture", "PASS PatchLib capture");
+            for (int i = 0; i < Integer.getInteger("afap.test.restores", 2); i++)
+                child(agent, "restore", "PASS PatchLib restore");
+            Path blob;
+            try (var profiles = Files.list(game.resolve("cache/profiles"))) {
+                blob = profiles.findFirst().orElseThrow().resolve("patchlib.zst");
+            }
+            byte[] bytes = Files.readAllBytes(blob);
+            bytes[bytes.length - 1] ^= 1;
+            Files.write(blob, bytes);
+            child(agent, "corrupt", "PatchLib preflight failed");
+            child(agent, "capture", "PASS PatchLib capture");
+            child(agent, "collision", "PatchLib site collision between loaders");
+            Path info = mod.resolve("mod_info.json");
+            String original = Files.readString(info);
+            Files.writeString(info, original.replace("1.1.2", "1.1.3"));
+            child(agent, "unsupported", "Unsupported PatchLib version");
+            Files.writeString(info, original);
+            Path jar = mod.resolve("jars/PatchLibAgent.jar");
+            var time = Files.getLastModifiedTime(jar);
+            bytes = Files.readAllBytes(jar);
+            bytes[bytes.length / 2] ^= 1;
+            Files.write(jar, bytes);
+            Files.setLastModifiedTime(jar, time);
+            child(agent, "binary", "Unsupported PatchLib 1.1.2 binary");
+        } finally {
+            try (var files = Files.walk(game)) {
+                for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+            }
+        }
+    }
+
+    private static void child(Path agent, String mode, String expected) throws Exception {
+        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java.exe").toString(),
+                "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-ea",
+                "-Djava.io.tmpdir=" + game, "-Dafap.gameDir=" + game, "-Dafap.cacheDir=" + game.resolve("cache")));
+        if (mode.equals("orphan")) command.add("-javaagent:" + mod.resolve("jars/PatchLibAgent.jar"));
+        command.addAll(List.of("-javaagent:" + agent, "-cp", System.getProperty("java.class.path"),
+                PatchLibTest.class.getName(), mode, agent.getParent().getParent().resolve("afap.log").toString()));
+        var child = new ProcessBuilder(command).directory(game.resolve("starsector-core").toFile())
+                .redirectErrorStream(true).start();
+        String output = new String(child.getInputStream().readAllBytes());
+        if (child.waitFor() != 0 || !output.contains(expected) || output.contains("WARNING:"))
+            throw new AssertionError(mode + "\n" + output);
+        output.lines().filter(line -> line.startsWith("[AFAP] PatchLib handlers=")).forEach(System.out::println);
+        System.out.println("PASS PatchLib " + mode);
+    }
+
+    private static int value(Class<?> type) throws Exception {
+        return (int) type.getMethod("value").invoke(type.getConstructor().newInstance());
+    }
+
+    private static void reject(ProfileStore store, Object object) throws Exception {
+        root = List.of(object);
+        try {
+            HeapSnapshot.capture(store, new LoaderRegistry(SYSTEM), PatchLibTest.class.getDeclaredField("root"));
+            throw new AssertionError("Heap accepted " + object.getClass());
+        } catch (IOException expected) {
+            assert expected.getMessage().contains(object.getClass().getName()) : expected;
+        } finally {
+            root = null;
+        }
+    }
+}

@@ -1,0 +1,661 @@
+package io.github.cyrrp.afap;
+
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.ModSpecAPI;
+import org.objectweb.asm.*;
+import org.objectweb.asm.tree.*;
+import patchlib.agent.AgentMain;
+import patchlib.agent.log.*;
+import patchlib.agent.matchers.*;
+import patchlib.agent.patch.*;
+import patchlib.agent.patch.advice.*;
+import patchlib.agent.patch.holder.*;
+import patchlib.agent.patch.redirect.*;
+import patchlib.agent.scan.*;
+import patchlib.agent.spec.PatchHandlerSpec;
+import patchlib.api.PatchLibImpl;
+import patchlib.bytebuddy.agent.builder.AgentBuilder;
+import patchlib.bytebuddy.agent.builder.ResettableClassFileTransformer;
+import patchlib.bytebuddy.dynamic.ClassFileLocator;
+import patchlib.bytebuddy.pool.TypePool;
+import patchlib.bytebuddy.utility.JavaModule;
+
+import java.io.*;
+import java.lang.instrument.*;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.ref.Reference;
+import java.lang.reflect.Field;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.*;
+import java.util.jar.JarFile;
+import java.util.regex.Pattern;
+
+import static io.github.cyrrp.afap.PatchLibPlan.*;
+import static org.objectweb.asm.Opcodes.*;
+
+/** Optional PatchLib 1.1.2 integration. Only link Adapter once the system loader can see the agent. */
+public final class PatchLibBridge {
+    private static final String AGENT = "patchlib.agent.AgentMain";
+    private static final String INSTALLER = "patchlib/agent/patch/PatchInstaller";
+    private static final String INDEX = "patchlib/agent/matchers/SubtypeIndex";
+    private static final String REDEFINITION = "patchlib/agent/patch/RedefinitionListener";
+    private static final String ADAPTER = "io/github/cyrrp/afap/PatchLibBridge$Adapter";
+    private static final String BUILDER = "patchlib/bytebuddy/agent/builder/AgentBuilder";
+    private static final ClassLoader SYSTEM = ClassLoader.getSystemClassLoader();
+    private static volatile PatchLibBridge active;
+    private final Path agent;
+    private final String fingerprint;
+    private final Instrumentation inst;
+    private final ProfileStore store;
+    private final boolean replay;
+    private final Map<String, Entry> entries = new ConcurrentHashMap<>();
+    private final Set<String> failedClasses = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger recordingCalls = new AtomicInteger();
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
+    private final AtomicInteger hits = new AtomicInteger(), live = new AtomicInteger(), retransformed = new AtomicInteger();
+    private volatile boolean recording, installed, ready;
+    private PatchLibPlan plan;
+    private ClassLoader modLoader;
+
+    private PatchLibBridge(ProfileStore.Profile profile, Instrumentation inst, ProfileStore store, boolean replay) {
+        this.agent = profile.patchLib().resolve("jars/PatchLibAgent.jar");
+        this.fingerprint = profile.fingerprint();
+        this.inst = inst;
+        this.store = store;
+        this.replay = replay;
+        recording = !replay;
+    }
+
+    static void fingerprint(Path dir, MessageDigest digest) throws IOException {
+        var version = Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(Files.readString(dir.resolve("mod_info.json")));
+        if (!version.find() || !version.group(1).equals("1.1.2"))
+            throw new IOException("Unsupported PatchLib version in " + dir + " (expected 1.1.2)");
+        verifyJar(dir.resolve("jars/PatchLibAgent.jar"), digest,
+                "ffc57f63f3fdac5c5c2fd96155b67eda11e74c9f6f40701bf679d4176b9cbbc2");
+        verifyJar(dir.resolve("jars/PatchLib.jar"), digest,
+                "48206ac2a42a357fd4393ee38e4be7f622ab22b0eed15cd837446872d16af23d");
+    }
+
+    private static void verifyJar(Path file, MessageDigest digest, String expected) throws IOException {
+        byte[] hash = ProfileStore.sha256().digest(Files.readAllBytes(file));
+        if (!HexFormat.of().formatHex(hash).equals(expected))
+            throw new IOException("Unsupported PatchLib 1.1.2 binary " + file);
+        digest.update(hash);
+    }
+
+    static void prepare(ProfileStore.Profile profile, Instrumentation inst, ProfileStore store, AfapAgent.Mode mode)
+            throws Exception {
+        boolean attached = System.getProperty("PatchLib_AgentAttached") != null;
+        for (Class<?> c : inst.getAllLoadedClasses()) {
+            String name = c.getName();
+            if (!name.startsWith("patchlib.")) continue;
+            if (name.equals("patchlib.agent.patch.PatchInstaller") || name.equals("patchlib.agent.matchers.SubtypeIndex"))
+                throw new IOException("PatchLib installer loaded before AFAP");
+            if (name.equals(AGENT) || name.equals("patchlib.PatchLibModPlugin")) {
+                if (profile.patchLib() == null || c.getClassLoader() != SYSTEM || !name.equals(AGENT))
+                    throw new IOException("Unexpected PatchLib runtime " + c);
+                attached = true;
+            }
+        }
+        if (profile.patchLib() == null) {
+            if (attached) throw new IOException("PatchLib attached without enabled mod");
+            return;
+        }
+        if (!inst.isRetransformClassesSupported()) throw new IOException("PatchLib requires retransformation");
+        var bridge = new PatchLibBridge(profile, inst, store, mode == AfapAgent.Mode.RESTORE);
+        AfapAgent.log("PatchLib version=1.1.2 mode=" + (bridge.replay ? "FAST_REPLAY" : "CAPTURE"));
+        try {
+            if (bridge.replay) {
+                byte[] bytes = store.readBlob("patchlib");
+                if (!MessageDigest.isEqual(ProfileStore.sha256().digest(bytes), store.readBlob("patchlib-sha256")))
+                    throw new IOException("Plan checksum mismatch");
+                if (!attached) {
+                    try (var jar = new JarFile(bridge.agent.toFile())) {
+                        inst.appendToSystemClassLoaderSearch(jar);
+                    }
+                }
+                bridge.checkAgent();
+                bridge.plan = PatchLibPlan.decode(bytes, profile.fingerprint());
+                Adapter.attach(inst);
+            } else if (attached) {
+                bridge.checkAgent();
+            }
+        } catch (Exception | LinkageError e) {
+            throw new IOException("PatchLib preflight failed", e);
+        }
+        active = bridge;
+    }
+
+    private void checkAgent() throws Exception {
+        for (String name : List.of(AGENT, "patchlib.api.PatchLib")) {
+            Class<?> type = Class.forName(name, false, SYSTEM);
+            if (type.getClassLoader() != SYSTEM || !Files.isSameFile(agent,
+                    Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI())))
+                throw new IOException("Wrong PatchLib class origin " + name);
+        }
+    }
+
+    static void checkObject(Object value) throws IOException {
+        String name = value.getClass().getName();
+        if (value instanceof Instrumentation || value instanceof ClassFileTransformer
+                || value instanceof MethodHandle || value instanceof MethodHandles.Lookup
+                || name.startsWith("patchlib.") && (name.startsWith("patchlib.agent.")
+                || name.startsWith("patchlib.bytebuddy.") || name.equals("patchlib.api.PatchLibImpl")
+                || name.startsWith("patchlib.api.store.")))
+            throw new IOException("Process-local object reached from heap " + name);
+    }
+
+    // PatchInstaller still builds its real matchers and transformer. Intercept exactly the point
+    // where it has bound all handlers, and the final registration, before any retransformation.
+    static byte[] hook(ClassLoader loader, String name, byte[] bytes) throws IOException {
+        var bridge = active;
+        if (name.equals("patchlib/agent/AgentMain") || name.equals("patchlib/PatchLibModPlugin")) {
+            if (bridge == null || name.equals("patchlib/agent/AgentMain") && loader != SYSTEM)
+                throw new IOException("Unexpected PatchLib class " + name);
+        }
+        if (bridge == null || !name.equals(INSTALLER)
+                && !name.equals(bridge.replay ? INDEX : REDEFINITION)) return null;
+        if (loader != SYSTEM) throw new IOException("Unexpected PatchLib loader " + loader);
+        var node = new ClassNode();
+        new ClassReader(bytes).accept(node, 0);
+        int changes = 0;
+        for (var m : node.methods) {
+            if (name.equals(REDEFINITION) && m.name.equals("onComplete")) {
+                var check = new InsnList();
+                check.add(new VarInsnNode(ALOAD, 3));
+                check.add(new MethodInsnNode(INVOKESTATIC, ADAPTER, "redefined", "(Ljava/util/Map;)V", false));
+                m.instructions.insert(check);
+                changes++;
+            }
+            if (!m.name.equals("install") && !(name.equals(INDEX) && m.name.equals("<init>"))) continue;
+            for (var insn : m.instructions.toArray()) {
+                if (!(insn instanceof MethodInsnNode call)) continue;
+                if (call.owner.equals(INDEX) && call.name.equals("build")) {
+                    m.instructions.set(call, new MethodInsnNode(INVOKESTATIC, ADAPTER, "fillIndex",
+                            "(L" + INDEX + ";" + call.desc.substring(1), false));
+                    changes++;
+                }
+                if (call.owner.equals("patchlib/agent/matchers/GateMatcher") && call.name.equals("create")) {
+                    var bind = new InsnList();
+                    bind.add(new InsnNode(DUP2));
+                    bind.add(new VarInsnNode(ALOAD, 2)); // actual mod loader
+                    bind.add(new VarInsnNode(ALOAD, 3)); // unsorted specs
+                    bind.add(new VarInsnNode(ALOAD, 4)); // discovery
+                    bind.add(new MethodInsnNode(INVOKESTATIC, ADAPTER, "bound", "(Ljava/util/List;L" + INDEX
+                            + ";Ljava/lang/ClassLoader;Ljava/util/List;Lpatchlib/agent/scan/DiscoveryData;)V", false));
+                    m.instructions.insertBefore(call, bind);
+                    changes++;
+                }
+                if (call.owner.equals(BUILDER) && call.name.equals("installOn")) {
+                    m.instructions.set(call, new MethodInsnNode(INVOKESTATIC, ADAPTER, "install",
+                            "(L" + BUILDER + ";" + call.desc.substring(1), false));
+                    changes++;
+                }
+            }
+        }
+        if (changes != (name.equals(INSTALLER) ? 2 : 1)) throw new IOException("Incompatible PatchLib ABI " + name);
+        var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        return writer.toByteArray();
+    }
+
+    static void registerLoaders(LoaderRegistry registry) throws IOException {
+        var b = active;
+        if (b == null) return;
+        b.check();
+        registry.loaderId(b.modLoader);
+        for (var e : b.entries.values()) registry.loaderId(e.loader);
+    }
+
+    static void capture(ProfileStore store, LoaderRegistry registry, IdentityHashMap<Object, Integer> ids)
+            throws IOException, ReflectiveOperationException {
+        var b = active;
+        if (b == null) return;
+        b.check();
+        try { b.checkAgent(); }
+        catch (Exception e) { throw new IOException("PatchLib agent identity", e); }
+        int loaders = registry.loaderCount();
+        int generation = b.live.get();
+        var plan = Adapter.snapshot(b, registry, ids);
+        byte[] data = plan.encode(b.fingerprint);
+        b.recording = false;
+        b.check();
+        if (b.recordingCalls.get() != 0 || generation != b.live.get() || loaders != registry.loaderCount())
+            throw new IOException("PatchLib changed during snapshot");
+        store.writeBlob("patchlib", data);
+        store.writeBlob("patchlib-sha256", ProfileStore.sha256().digest(data));
+        b.report(plan);
+    }
+
+    static void restore(LoaderRegistry registry) throws Exception {
+        var b = active;
+        if (b == null) return;
+        long start = System.nanoTime();
+        var plan = b.plan;
+        b.modLoader = registry.loader(plan.modLoader());
+        for (var c : plan.code())
+            b.entries.put(c.name(), new Entry(registry.loader(c.loader()), c.source(), c.inputHash(), c.output()));
+        Adapter.restore(b);
+        b.check();
+        b.report(plan);
+        b.plan = null;
+        AfapAgent.log("PatchLib discoveryCache=HIT tests=passed restoreMs=" + (System.nanoTime() - start) / 1e6);
+    }
+
+    private void report(PatchLibPlan p) {
+        AfapAgent.log("PatchLib handlers=" + p.handlers().size() + " advice=" + p.advice().size()
+                + " redirects=" + p.redirects().size() + " classes=" + p.code().size() + " replayHits=" + hits
+                + " liveTransforms=" + live + " retransformed=" + retransformed + " failedTransforms=" + failedClasses.size());
+    }
+
+    private void check() throws IOException {
+        if (failure.get() != null) throw new IOException("PatchLib transformation failed", failure.get());
+        if (!installed || modLoader == null) throw new IOException("PatchLib installer was not observed");
+    }
+
+    static void verify() throws IOException {
+        var b = active;
+        if (b != null) {
+            b.ready = true;
+            b.check();
+        }
+    }
+
+    static void stop() {
+        var b = active;
+        active = null;
+        if (b != null) {
+            b.recording = false;
+            b.entries.clear();
+            if (b.installed) Adapter.clear();
+        }
+    }
+
+    private void fail(String name, ClassLoader loader, Throwable cause) {
+        failedClasses.add(name.replace('.', '/'));
+        var error = new IllegalStateException("PatchLib failed " + name + " loader=" + loader, cause);
+        if (!failure.compareAndSet(null, error)) return;
+        AfapAgent.log(error + " " + cause + " failedTransforms=" + failedClasses.size());
+        if (ready) {
+            try { store.quarantine(fingerprint, error.toString()); }
+            catch (IOException e) { AfapAgent.log("PatchLib quarantine failed " + e); }
+        }
+    }
+
+    private static final class Entry {
+        final ClassLoader loader;
+        final String source;
+        final byte[] hash, bytes;
+        volatile boolean applied;
+
+        Entry(ClassLoader loader, String source, byte[] hash, byte[] bytes) {
+            this.loader = loader;
+            this.source = source;
+            this.hash = hash;
+            this.bytes = bytes;
+        }
+
+        static String location(ProtectionDomain domain) {
+            var source = domain == null ? null : domain.getCodeSource();
+            return source == null || source.getLocation() == null ? "" : source.getLocation().toExternalForm();
+        }
+    }
+
+    private byte[] transform(ClassFileTransformer original, Module module, ClassLoader loader, String name,
+                             Class<?> type, ProtectionDomain domain, byte[] input) throws IllegalClassFormatException {
+        if (name == null || !replay && !recording)
+            return original.transform(module, loader, name, type, domain, input);
+        if (!replay) {
+            recordingCalls.incrementAndGet();
+            try {
+                byte[] output = original.transform(module, loader, name, type, domain, input);
+                if (output != null && recording) {
+                    var item = new Entry(loader, Entry.location(domain), ProfileStore.sha256().digest(input), output.clone());
+                    var old = entries.put(name, item);
+                    if (old != null && old.loader != loader) fail(name, loader, new IOException("Ambiguous PatchLib class"));
+                    live.incrementAndGet();
+                } else if (output == null && entries.containsKey(name)) {
+                    fail(name, loader, new IOException("PatchLib transformation lost on retransformation"));
+                }
+                return output;
+            } catch (Throwable failure) {
+                fail(name, loader, failure);
+                throw failure;
+            } finally {
+                recordingCalls.decrementAndGet();
+            }
+        }
+        var known = entries.get(name);
+        try {
+            if (known != null && known.loader == loader && known.source.equals(Entry.location(domain))
+                    && Arrays.equals(known.hash, ProfileStore.sha256().digest(input))) {
+                hits.incrementAndGet();
+                known.applied = true;
+                return known.bytes.clone();
+            }
+            byte[] output = original.transform(module, loader, name, type, domain, input);
+            if (failedClasses.contains(name)) return new byte[]{0};
+            if (output != null) {
+                live.incrementAndGet();
+                if (known != null && known.loader != loader)
+                    throw new IOException("PatchLib site collision between loaders");
+                if (known != null) known.applied = true;
+            } else if (known != null && known.loader == loader) {
+                throw new IOException("Missing mandatory PatchLib transformation");
+            }
+            return output;
+        } catch (Throwable e) {
+            fail(name, loader, e);
+            // The JVM treats a transformer exception as a no-op. Reject the definition instead
+            // of allowing a known target to execute unpatched, even after the menu has opened.
+            return new byte[]{0};
+        }
+    }
+
+    /** All references to the optional API live behind this linkage boundary. */
+    public static final class Adapter {
+        private static List<InstallationData> bound;
+        private static Set<String> subtypes;
+        private static DiscoveryData discovery;
+        private static final String SCANNER = "classScanner";
+
+        private Adapter() {}
+
+        private static Field field(Class<?> owner, String name) throws ReflectiveOperationException {
+            var field = owner.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+
+        static void attach(Instrumentation inst) throws ReflectiveOperationException {
+            if (field(AgentMain.class, SCANNER).get(null) != null)
+                throw new IllegalStateException("PatchLib already initialized");
+            AgentMain.agentmain("", inst);
+        }
+
+        public static void redefined(Map<List<Class<?>>, Throwable> failures) {
+            var b = active;
+            if (b == null) return;
+            failures.forEach((batch, error) -> {
+                if (batch.size() == 1) b.fail(batch.getFirst().getName(), batch.getFirst().getClassLoader(), error);
+            });
+        }
+
+        @SuppressWarnings("unchecked")
+        private static Set<String> matches(SubtypeIndex index) throws ReflectiveOperationException {
+            return (Set<String>) field(SubtypeIndex.class, "matches").get(index);
+        }
+
+        public static void fillIndex(SubtypeIndex index, DiscoveryData source, List<InstallationData> data)
+                throws ReflectiveOperationException {
+            var b = active;
+            if (b == null || b.plan == null) index.build(source, data);
+            else matches(index).addAll(b.plan.subtypes());
+        }
+
+        public static void bound(List<InstallationData> data, SubtypeIndex index, ClassLoader loader,
+                                 List<PatchHandlerSpec> specs, DiscoveryData source) throws ReflectiveOperationException {
+            var b = active;
+            if (b == null) return;
+            if (bound != null || data.size() != specs.size() || PatchSiteRegistry.getHandlers().size() != data.size()) {
+                b.fail("handler binding", loader, new IOException("Expected " + specs.size() + " handlers, got " + data.size()));
+                return;
+            }
+            b.modLoader = loader;
+            bound = data;
+            discovery = source;
+            subtypes = matches(index);
+            if (b.replay) {
+                if (!specs.equals(PatchSiteRegistry.getHandlers()) || !subtypes.equals(Set.copyOf(b.plan.subtypes())))
+                    throw new IllegalStateException("PatchLib handler order or index changed");
+                restoreSites(b);
+            }
+        }
+
+        private static void clear() {
+            bound = null;
+            discovery = null;
+            subtypes = null;
+        }
+
+        public static ResettableClassFileTransformer install(AgentBuilder builder, Instrumentation inst) throws Exception {
+            var b = active;
+            if (b == null) return builder.installOn(inst);
+            builder = builder.with(new AgentBuilder.Listener.Adapter() {
+                @Override public void onError(String name, ClassLoader loader, JavaModule module, boolean loaded, Throwable t) {
+                    var current = active;
+                    if (current != null) current.fail(name, loader, t);
+                }
+            });
+            if (!b.replay) {
+                var transformer = builder.with((AgentBuilder.TransformerDecorator) Recorder::new).installOn(inst);
+                b.installed = true;
+                return transformer;
+            }
+            if (bound == null) throw new IOException("Missing PatchLib handler hook");
+            var original = (ResettableClassFileTransformer) builder.makeRaw();
+            inst.addTransformer(new Recorder(original), true);
+            b.installed = true;
+            retransform(b);
+            return original;
+        }
+
+        private static final class Recorder extends ResettableClassFileTransformer.WithDelegation {
+            Recorder(ResettableClassFileTransformer original) { super(original); }
+
+            @Override public byte[] transform(Module module, ClassLoader loader, String name, Class<?> type,
+                                              ProtectionDomain domain, byte[] bytes) throws IllegalClassFormatException {
+                var b = active;
+                return b == null ? classFileTransformer.transform(module, loader, name, type, domain, bytes)
+                        : b.transform(classFileTransformer, module, loader, name, type, domain, bytes);
+            }
+        }
+
+        // Mirror the cheap part of GateMatcher. Leave structural and Janino matching to Byte Buddy.
+        private static void retransform(PatchLibBridge b) throws Exception {
+            var candidates = new HashSet<>(subtypes);
+            boolean structural = false, subtype = false;
+            for (var item : bound) {
+                var query = item.spec().targetClass();
+                if (!query.typeName().isEmpty()) candidates.add(query.typeName());
+                else if (!query.subtypeName().isEmpty()) subtype = true;
+                else structural = true;
+            }
+            ClassLoader script = subtype ? Global.getSettings().getScriptClassLoader() : null;
+            var seen = new HashSet<Class<?>>();
+            while (true) {
+                var batch = new ArrayList<Class<?>>();
+                for (Class<?> type : b.inst.getAllLoadedClasses()) {
+                    if (type.isArray() || type.isPrimitive() || type.isHidden() || !seen.add(type)) continue;
+                    String name = type.getName();
+                    var entry = b.entries.get(name.replace('.', '/'));
+                    if (entry != null && entry.loader == type.getClassLoader()) {
+                        if (entry.applied) continue;
+                        if (!b.inst.isModifiableClass(type)) throw new UnmodifiableClassException(name);
+                    } else {
+                        boolean scriptClass = script != null && script == type.getClassLoader();
+                        if (!structural && !scriptClass && !candidates.contains(name)) continue;
+                        if (IgnoreMatcher.isIgnored(name) || !b.inst.isModifiableClass(type)) continue;
+                    }
+                    batch.add(type);
+                }
+                if (batch.isEmpty()) break;
+                apply(b, batch);
+                b.check();
+                for (var type : batch) {
+                    var entry = b.entries.get(type.getName().replace('.', '/'));
+                    if (entry != null && entry.loader == type.getClassLoader() && !entry.applied)
+                        throw new IOException("PatchLib missed " + type.getName());
+                }
+            }
+        }
+
+        private static void apply(PatchLibBridge b, List<Class<?>> batch) throws Exception {
+            try {
+                b.inst.retransformClasses(batch.toArray(Class<?>[]::new));
+                b.retransformed.addAndGet(batch.size());
+            } catch (LinkageError | RuntimeException | UnmodifiableClassException e) {
+                if (batch.size() == 1) throw e;
+                int mid = batch.size() / 2;
+                apply(b, batch.subList(0, mid));
+                apply(b, batch.subList(mid, batch.size()));
+            }
+        }
+
+        private static List<Integer> ids(List<InstallationData> items, Map<InstallationData, Integer> index) {
+            return items.stream().map(item -> Objects.requireNonNull(index.get(item))).toList();
+        }
+
+        private static String[] keys(Class<?> registry, String name) throws ReflectiveOperationException {
+            synchronized (registry) {
+                var map = (Map<?, ?>) field(registry, name).get(null);
+                String[] keys = new String[map.size()];
+                map.forEach((key, id) -> keys[(Integer) id] = (String) key);
+                return keys;
+            }
+        }
+
+        static PatchLibPlan snapshot(PatchLibBridge b, LoaderRegistry registry, IdentityHashMap<Object, Integer> heap)
+                throws ReflectiveOperationException, IOException {
+            Class<?> dataStore = patchlib.agent.context.util.PatchTransientDataStore.class;
+            var data = (Map<?, ?>) field(dataStore, "DATA").get(null);
+            for (var key : data.keySet()) {
+                Object owner = ((Reference<?>) key).get();
+                if (owner != null && heap.containsKey(owner)) throw new IOException("PatchLib Context.getData owner in heap");
+            }
+
+            var handlers = new ArrayList<Handler>();
+            var index = new IdentityHashMap<InstallationData, Integer>();
+            for (var item : bound) {
+                var spec = item.spec();
+                index.put(item, handlers.size());
+                handlers.add(new Handler(spec.handlerClassName(), spec.handlerMethodName(), spec.sourceMod().getId(),
+                        spec.order(), spec.targetClass(), spec.targetMethod(), spec.patchSpec()));
+            }
+            var states = PatchStateRegistry.getPatchClassNames().stream()
+                    .map(name -> new State(name, PatchStateRegistry.isEnabled(name))).toList();
+            var classes = new ArrayList<Discovered>();
+            for (var c : discovery.classes())
+                classes.add(new Discovered(c.type().getName(), c.sourceMod() == null ? "" : c.sourceMod().getId(),
+                        c.isFromStarsector()));
+
+            var advice = new ArrayList<Advice>();
+            Field virtual = field(AdvicePatchSite.class, "isVirtualMethod");
+            for (String key : keys(AdvicePatchRegistry.class, "ADVICE_PATCH_SITE_IDS")) {
+                var site = AdvicePatchRegistry.getSite(advice.size());
+                advice.add(new Advice(key, virtual.getBoolean(site), ids(site.before, index),
+                        ids(site.after, index), ids(site.except, index)));
+            }
+            var redirects = new ArrayList<Redirect>();
+            for (String key : keys(RedirectPatchRegistry.class, "REDIRECT_PATCH_SITE_IDS")) {
+                var site = RedirectPatchRegistry.getSite(redirects.size());
+                var entry = b.entries.get(site.hostClassName().replace('.', '/'));
+                if (entry == null || entry.loader != site.hostLoader()) throw new IOException("PatchLib host mismatch " + key);
+                var original = site.original();
+                redirects.add(new Redirect(key, ids(site.installationDataList(), index), site.redirectType(),
+                        site.hasReceiver(), original.kind(), original.owner().descriptorString(), original.methodName(),
+                        original.lookupDescriptor()));
+            }
+            var code = new ArrayList<Code>();
+            b.entries.forEach((name, e) -> code.add(new Code(name, registry.loaderId(e.loader), e.source, e.hash, e.bytes)));
+            return new PatchLibPlan(registry.loaderId(b.modLoader), handlers, states, List.copyOf(subtypes),
+                    classes, advice, redirects, code);
+        }
+
+        private static List<InstallationData> handlers(List<Integer> indices) {
+            return indices.stream().map(bound::get).toList();
+        }
+
+        private static void register(String[] member, List<InstallationData> items) {
+            PatchedClassRegistry.register(member[0], member[1], items);
+            PatchSiteRegistry.addSite(items, member[0], member[1], member[2]);
+        }
+
+        private static void restoreSites(PatchLibBridge b) throws ReflectiveOperationException {
+            int id = 0;
+            for (var site : b.plan.advice()) {
+                var before = handlers(site.before());
+                var after = handlers(site.after());
+                var except = handlers(site.except());
+                String[] m = member(site.key());
+                var fresh = new AdvicePatchSite(AdviceHandleChain.createHandleChain(before),
+                        AdviceHandleChain.createHandleChain(after), AdviceHandleChain.createHandleChain(except),
+                        before, after, except, m[0], m[1], m[2], site.virtual());
+                if (AdvicePatchRegistry.register(site.key(), fresh) != id || AdvicePatchRegistry.getSite(id) != fresh
+                        || AdviceHolders.getBeforeField(id).get(null) != fresh.beforeChain
+                        || AdviceHolders.getAfterField(id).get(null) != fresh.afterChain)
+                    throw new IllegalStateException("PatchLib advice holder mismatch " + site.key());
+                var indices = new ArrayList<>(site.before());
+                indices.addAll(site.after());
+                indices.addAll(site.except());
+                indices.sort(null);
+                register(m, handlers(indices));
+                id++;
+            }
+            id = 0;
+            for (var site : b.plan.redirects()) {
+                String[] m = member(site.key());
+                var loader = b.entries.get(m[0].replace('.', '/')).loader;
+                var items = handlers(site.handlers());
+                var fresh = new RedirectPatchSite(items, site.type(), loader, m[0], site.original(), site.receiver());
+                if (RedirectPatchRegistry.register(site.key(), fresh) != id || RedirectPatchRegistry.getSite(id) != fresh)
+                    throw new IllegalStateException("PatchLib redirect mismatch " + site.key());
+                // Its initializer resolves the original member with a private host lookup on first use.
+                RedirectHolders.getRedirectField(id++);
+                register(m, items);
+            }
+        }
+
+        // Reopen locators in mod order. The lazy pool reads a class only if a later API query needs it.
+        @SuppressWarnings("unchecked")
+        private static DiscoveryData discovery(PatchLibPlan plan) throws ReflectiveOperationException {
+            var discoverer = new ClassDiscoverer();
+            var jars = ClassDiscoverer.class.getDeclaredMethod("getAllJars");
+            var locators = ClassDiscoverer.class.getDeclaredMethod("getLocators", List.class);
+            jars.setAccessible(true);
+            locators.setAccessible(true);
+            var files = (List<ClassFileLocator>) locators.invoke(discoverer, jars.invoke(discoverer));
+            var pool = TypePool.Default.WithLazyResolution.of(new ClassFileLocator.Compound(files));
+            var manager = Global.getSettings().getModManager();
+            var mods = new HashMap<String, ModSpecAPI>();
+            java.util.function.Function<String, ModSpecAPI> lookup = manager::getModSpec;
+            var classes = new ArrayList<DiscoveredClass>();
+            for (var c : plan.classes()) {
+                var mod = c.mod().isEmpty() ? null : Objects.requireNonNull(
+                        mods.computeIfAbsent(c.mod(), lookup), c.mod());
+                classes.add(new DiscoveredClass(pool.describe(c.name()).resolve(), mod, c.game()));
+            }
+            return new DiscoveryData(pool, files, classes);
+        }
+
+        static void restore(PatchLibBridge b) throws Exception {
+            if (Class.forName("patchlib.api.PatchLib", false, b.modLoader) != patchlib.api.PatchLib.class)
+                throw new IOException("PatchLib API loader split");
+            LogBuffer.install();
+            var source = discovery(b.plan);
+            var scanner = new ClassScanner(source, b.modLoader);
+            field(AgentMain.class, SCANNER).set(null, scanner);
+            PatchLibImpl.init(scanner);
+            var manager = Global.getSettings().getModManager();
+            var specs = new ArrayList<PatchHandlerSpec>();
+            for (var h : b.plan.handlers())
+                specs.add(new PatchHandlerSpec(h.owner(), h.method(), Objects.requireNonNull(manager.getModSpec(h.mod())),
+                        h.order(), h.target(), h.query(), h.patch()));
+            for (var state : b.plan.states()) PatchStateRegistry.setEnabled(state.handler(), state.enabled());
+            new PatchInstaller().install(b.inst, b.modLoader, specs, source);
+            b.check();
+            clear();
+            PatchTraceAppender.install();
+            var tests = Class.forName("patchlib.test.PatchLibTests", true, b.modLoader);
+            tests.getMethod("runTests").invoke(tests.getConstructor().newInstance());
+            for (var state : b.plan.states()) {
+                if (PatchStateRegistry.isEnabled(state.handler()) != state.enabled())
+                    throw new IOException("PatchLib state changed " + state.handler());
+            }
+        }
+    }
+}

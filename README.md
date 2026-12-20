@@ -41,6 +41,20 @@ If a cached snapshot ever fails to load, AFAP automatically discards it and fall
 
 Check `mods\AFAP\afap.log` after launch to see whether AFAP ran `CAPTURE`, `RESTORE`, or fell back to `PASS_THROUGH` (and why).
 
+### PatchLib
+
+AFAP recognizes the enabled [PatchLib 1.1.2 release](https://github.com/Lukas22041/PatchLib/releases/tag/1.1.2) automatically. Leave its mod files and launch options unchanged. AFAP checks both release JARs by SHA-256. Other builds use normal startup.
+
+The first launch runs PatchLib normally. On subsequent launches AFAP recreates the scanner and patch runtime after restoring the heap, rebinds handlers, restores toggles and patch sites, and runs PatchLib's bundled tests. The live transformer reuses cached output only when the defining loader, class name, code source and input bytes match. It handles changed and newly loaded classes during gameplay.
+
+AFAP skips snapshot publication if a live agent object or a game object with PatchLib transient data would lose state. PatchLib 1.1.2 shares site IDs across loaders. If two loaders patch the same binary name, AFAP rejects the snapshot. A collision detected during gameplay blocks the conflicting definition and quarantines the profile. See `afap.log` for the class and loader.
+
+### Building and testing
+
+Run `build.ps1 -JdkHome <jdk> -LwjglJar <starsector-core\lwjgl.jar> -Test` with JDK 27 or 28. Keep the game's API, Log4j, JSON and LWJGL utility JARs next to `lwjgl.jar`. The build downloads and verifies the official PatchLib archive once. For offline builds place the original `PatchLib.zip` at `build\PatchLib-1.1.2.zip`. PatchLib stays outside the AFAP agent JAR.
+
+The integration test uses separate JVMs, a mock settings and mod manager, the release JARs, and a small fixture mod. It never starts Starsector.
+
 ## Settings
 
 Edit `mods\AFAP\afap.properties` while the game is closed:

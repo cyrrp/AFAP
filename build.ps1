@@ -31,12 +31,29 @@ $work = "$PSScriptRoot\build"
 $agent = "$PSScriptRoot\agent\AFAPAgent.jar"
 New-Item -ItemType Directory -Force "$work\tmp", "$PSScriptRoot\agent" | Out-Null
 $oldTmp, $oldTemp = $env:TMP, $env:TEMP
-$compile = @('-J-XX:-UsePerfData','--release','27','-encoding','UTF-8','-Xlint:all','-Werror')
+# Compile only the files supplied explicitly. PatchLib's JAR also contains Java sources.
+$compile = @('-J-XX:-UsePerfData','--release','27','-encoding','UTF-8','-Xlint:all','-Werror',
+             '-implicit:none','--source-path',"$work\empty-source-path")
 $main = Get-ChildItem "$PSScriptRoot\src\main\java" -Recurse -Filter *.java
 $libs = Get-ChildItem "$PSScriptRoot\lib\*.jar"
 Push-Location $work
 try {
     $env:TMP = $env:TEMP = "$work\tmp"
+    New-Item -ItemType Directory -Force "$work\empty-source-path" | Out-Null
+    # Compile-only. Never put PatchLib (or its relocated Byte Buddy) on the game's classpath.
+    $core = Split-Path $LwjglJar
+    $archive = "$work\PatchLib-1.1.2.zip"
+    if (!(Test-Path -LiteralPath $archive)) {
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Lukas22041/PatchLib/releases/download/1.1.2/PatchLib.zip' -OutFile "$archive.tmp"
+        Move-Item -LiteralPath "$archive.tmp" -Destination $archive
+    }
+    if ((Get-FileHash -LiteralPath $archive).Hash -ne 'B2895B9D5D9FC7BE10A5D68907A3B671E9B2ACB49E77F0D27E62A62E651BA494') {
+        throw "Unexpected PatchLib archive at $archive"
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath "$work\patchlib" -Force
+    $patchMod = "$work\patchlib\PatchLib"
+    $patchAgent = "$patchMod\jars\PatchLibAgent.jar"
+    $api = "$core\starfarer.api.jar;$core\log4j-1.2.9.jar"
     foreach ($dir in 'out','tests') {
         if (Test-Path $dir) {
             $target = (Resolve-Path $dir).Path
@@ -44,9 +61,11 @@ try {
             Remove-Item -LiteralPath $target -Recurse -Force
         }
     }
-    # javac forbids --add-exports with --release. Only the compiler sees this JDK class.
-    Invoke-JdkTool jar '-J-XX:-UsePerfData' xf "$bin\..\jmods\java.base.jmod" classes/jdk/internal/misc/Unsafe.class classes/jdk/internal/misc/VM.class
-    Invoke-JdkTool javac @compile -cp "classes;../lib/*;$LwjglJar" -d out $main.FullName
+    # javac forbids --add-exports with --release. Some JDK distributions omit jmods.
+    Invoke-JdkTool jimage '-J-XX:-UsePerfData' extract --dir=compile `
+        '--include=regex:/java.base/jdk/internal/misc/(Unsafe|VM)\.class' "$bin\..\lib\modules"
+    Invoke-JdkTool javac @compile -cp "compile/java.base;../lib/*;$LwjglJar;$api;$patchAgent" -d out $main.FullName
+    if (Get-ChildItem out -Exclude io) { throw 'Unexpected compile-only classes in AFAP output' }
     $pkg = 'io/github/cyrrp/afap'
     # Private resource root keeps game and mod versions of ASM and JNI independent.
     New-Item -ItemType Directory out/afap-libs | Out-Null
@@ -66,12 +85,17 @@ try {
         $tests = Get-ChildItem ../src/test/java -Recurse -Filter *.java
         $json = Join-Path (Split-Path $LwjglJar) 'json.jar'
         if (!(Test-Path -LiteralPath $json)) { $json = Join-Path (Split-Path (Split-Path $LwjglJar)) 'starsector-core\json.jar' }
-        Invoke-JdkTool javac @compile -cp "$agent;$json" -d tests $tests.FullName
+        Invoke-JdkTool javac @compile -cp "$agent;$json;$api;$patchAgent" -d tests $tests.FullName
         New-Item -ItemType Directory -Force tmp/game/mods,tmp/game/starsector-core | Out-Null
         '{"enabledMods":[]}' | Set-Content -Encoding ascii tmp/game/mods/enabled_mods.json
         Invoke-JdkTool java '-XX:-UsePerfData' --enable-native-access=ALL-UNNAMED "-Djava.io.tmpdir=$work\tmp" `
             "-Dafap.gameDir=$work\tmp\game" "-Dafap.cacheDir=$work\tmp\cache" "-javaagent:$agent" -ea -cp "tests;$agent;$json" io.github.cyrrp.afap.AfapCoreTest
         Invoke-JdkTool java '-XX:-UsePerfData' --enable-native-access=ALL-UNNAMED "-Djava.io.tmpdir=$work\tmp" -ea -cp "tests;$agent" io.github.cyrrp.afap.AgentTest
+        Invoke-JdkTool javac @compile -cp $patchAgent -d tests/fixture-mod "$PSScriptRoot\src\test\patchlib\Fixture.java"
+        Invoke-JdkTool jar '-J-XX:-UsePerfData' cf fixture.jar -C tests/fixture-mod .
+        Invoke-JdkTool java '-XX:-UsePerfData' "-Djava.io.tmpdir=$work\tmp" -ea `
+            -cp "$work\tests;$agent;$api;$LwjglJar;$core\lwjgl_util.jar;$json" `
+            io.github.cyrrp.afap.PatchLibTest run $patchMod $agent
         & "$PSScriptRoot\src\test\InstallTest.ps1"
     }
 } finally {

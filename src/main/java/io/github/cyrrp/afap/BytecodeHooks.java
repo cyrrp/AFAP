@@ -54,6 +54,7 @@ final class BytecodeHooks implements ClassFileTransformer {
                 || name.startsWith("com/github/luben/zstd/")) return null;
         try {
             if (capture) LoaderRegistry.remember(loader, name, bytes);
+            if (name.startsWith("patchlib/")) return PatchLibBridge.hook(loader, name, bytes);
             boolean freeze = frozen.contains(name);
             boolean gpu = name.startsWith(GL) && switch (name.substring(GL.length())) {
                 case "GL11", "GL30", "ARBFramebufferObject", "EXTFramebufferObject" -> true;

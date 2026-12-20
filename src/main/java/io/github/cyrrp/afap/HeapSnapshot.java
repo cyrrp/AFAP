@@ -47,6 +47,7 @@ public final class HeapSnapshot {
 
     private static boolean gameClass(Class<?> type) {
         String name = type.getName();
+        if (name.startsWith("patchlib.")) return false;
         if (name.startsWith("com.fs."))
             return !name.startsWith("com.fs.state.") && !isLauncherPrefs(type)
                     && !name.startsWith("com.fs.starfarer.StarfarerLauncher")
@@ -98,8 +99,10 @@ public final class HeapSnapshot {
             }
         }
         var registry = new LoaderRegistry(ClassLoader.getSystemClassLoader());
+        PatchLibBridge.registerLoaders(registry);
         var writer = new Writer(registry, frozen);
         store.writeBlob("heap", writer.encode(roots.toArray(Field[]::new)));
+        PatchLibBridge.capture(store, registry, writer.ids);
         registry.capture(store);
         var names = frozen.stream().map(c -> c.getName().replace('.', '/')).sorted().toList();
         store.writeBlob("frozen", String.join("\n", names).getBytes(StandardCharsets.UTF_8));
@@ -349,6 +352,7 @@ public final class HeapSnapshot {
         private void writeObject(int index, Object value, DataOutputStream out, DataOutputStream fields)
                 throws IOException, ReflectiveOperationException {
             Class<?> type = value.getClass();
+            PatchLibBridge.checkObject(value);
             if (type.isArray()) {
                 out.writeInt(ARRAY);
                 out.writeInt(registry.classId(type));
