@@ -165,6 +165,11 @@ public final class AgentTest {
         mode.set(null, RESTORE);
         // The game's session assignment and initedCodex guard must both run.
         assert restore.transform(loader, TITLE, null, null, title) == null;
+        assert new BytecodeHooks(RESTORE, Set.of(TITLE)).transform(loader, TITLE, null, null, title) == null;
+        var freeze = new BytecodeHooks(RESTORE, Set.of("fixture/Freeze"));
+        var frozen = parse(freeze.transform(loader, "fixture/Freeze", null, null, source));
+        assert frozen.fields.getFirst().value.equals(2f) && frozen.methods.size() == 1;
+        assert frozen.methods.getFirst().instructions.getFirst().getOpcode() == NOP;
         var ui = new BytecodeHooks(RESTORE, Set.of(TITLE), true);
         var hooked = parse(ui.transform(loader, TITLE, null, null, title));
         assert hooked.methods.getFirst().instructions.size() == parse(title).methods.getFirst().instructions.size();

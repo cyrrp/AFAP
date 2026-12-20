@@ -52,7 +52,9 @@ public final class HeapSnapshot {
             return !name.startsWith("com.fs.state.") && !isLauncherPrefs(type)
                     && !name.startsWith("com.fs.starfarer.StarfarerLauncher")
                     && !name.equals("com.fs.graphics.L") && !name.equals("com.fs.graphics.util.GLListManager");
-        if (name.startsWith("com.genir.renderer.")) return name.endsWith(".loading.ScriptStore");
+        if (name.startsWith("com.genir.renderer.")) return name.endsWith(".loading.ScriptStore")
+                || name.equals("com.genir.renderer.overrides.loading.textures.DDSIntegration")
+                || name.equals("com.genir.renderer.overrides.GameState");
         if (name.startsWith("kotlin.") || name.startsWith("kotlinx.") || name.startsWith("io.github.cyrrp.afap.")
                 || name.startsWith("com.starsector.maptelemetry.") || name.startsWith("com.starsector.prepatcher.")
                 || name.startsWith("org.objectweb.asm.") || name.startsWith("com.github.luben.zstd.")) return false;
@@ -76,6 +78,7 @@ public final class HeapSnapshot {
     static void capture(ProfileStore store, Instrumentation instrumentation, Set<Class<?>> before)
             throws IOException, ReflectiveOperationException {
         var roots = new ArrayList<Field>();
+        roots.add(GpuSnapshot.textureRoot());
         var frozen = new HashSet<Class<?>>();
         int kept = 0, reinit = 0;
         for (Class<?> type : initialized(instrumentation)) {

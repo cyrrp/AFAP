@@ -4,6 +4,7 @@ import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.instrument.UnmodifiableClassException;
 import java.util.Arrays;
+import java.util.Objects;
 import java.security.ProtectionDomain;
 import java.util.Set;
 import org.objectweb.asm.*;
@@ -59,7 +60,7 @@ final class BytecodeHooks implements ClassFileTransformer {
                 || name.startsWith(AGENT) || name.startsWith("org/objectweb/asm/")
                 || name.startsWith("com/github/luben/zstd/")) return null;
         try {
-            if (capture) LoaderRegistry.remember(loader, name, bytes);
+            if (capture) LoaderRegistry.remember(loader, name, domain, bytes);
             if (name.startsWith("patchlib/")) return PatchLibBridge.hook(loader, name, bytes);
             boolean freeze = frozen.contains(name);
             if (overlay && name.equals(TITLE) && !freeze) return menuHook(bytes);
@@ -72,13 +73,28 @@ final class BytecodeHooks implements ClassFileTransformer {
             boolean display = !capture && name.equals(DISPLAY);
             boolean title = capture && name.equals(TITLE);
             boolean soundCandidate = name.startsWith("sound/");
-            if (!display && !title && !freeze && !gpu && !soundCandidate && !name.equals(LOADER)
-                    && !name.equals(capture ? SOUND : AL)) return null;
+            boolean instrument = display || title || gpu || name.equals(LOADER) || name.equals(capture ? SOUND : AL);
+            if (!instrument && !freeze && !soundCandidate) return null;
 
-            var node = new ClassNode();
-            new ClassReader(bytes).accept(node, 0);
-            String soundMapField = soundCandidate ? soundBufferMapField(node) : null;
-            if (soundCandidate && soundMapField == null && !freeze) return null;
+            var reader = new ClassReader(bytes);
+            ClassNode node = null;
+            String soundMapField = null;
+            if (instrument || soundCandidate) {
+                node = new ClassNode();
+                reader.accept(node, 0);
+                if (soundCandidate) soundMapField = soundBufferMapField(node);
+            }
+            if (!instrument && soundMapField == null) {
+                if (!freeze) return null;
+                byte[] result = freezeOnly(reader);
+                if (!AfapAgent.isActive() || !frozen.contains(name)) return null;
+                if (result != null) AfapAgent.mutating();
+                if (overlay && name.equals(TITLE)) {
+                    byte[] hooked = menuHook(result == null ? bytes : result);
+                    if (hooked != null) return hooked;
+                }
+                return result;
+            }
             if (freeze) {
                 node.methods.removeIf(m -> m.name.equals("<clinit>"));
                 for (FieldNode field : node.fields) field.value = constant(field.desc, field.value);
@@ -96,16 +112,34 @@ final class BytecodeHooks implements ClassFileTransformer {
             node.accept(writer);
             if (!AfapAgent.isActive() || freeze && !frozen.contains(name)) return null;
             if (freeze || !capture && name.equals(LOADER)) AfapAgent.mutating();
-            byte[] result = writer.toByteArray();
-            if (overlay && name.equals(TITLE)) {
-                byte[] hooked = menuHook(result);
-                if (hooked != null) return hooked;
-            }
-            return result;
+            return writer.toByteArray();
         } catch (Throwable failure) {
             AfapAgent.failed(new IllegalStateException("Hooking " + name, failure));
             return null;
         }
+    }
+
+    // Delegate directly to ClassWriter so ASM can copy each unchanged method from the reader.
+    private static byte[] freezeOnly(ClassReader reader) {
+        var writer = new ClassWriter(reader, 0);
+        var visitor = new ClassVisitor(ASM9, writer) {
+            boolean changed;
+
+            @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                                                       String[] exceptions) {
+                if (!name.equals("<clinit>")) return super.visitMethod(access, name, desc, signature, exceptions);
+                changed = true;
+                return null;
+            }
+
+            @Override public FieldVisitor visitField(int access, String name, String desc, String signature, Object value) {
+                Object fixed = constant(desc, value);
+                if (!Objects.equals(value, fixed)) changed = true;
+                return super.visitField(access, name, desc, signature, fixed);
+            }
+        };
+        reader.accept(visitor, 0);
+        return visitor.changed ? writer.toByteArray() : null;
     }
 
     // Keep the optional edit separate so even a failed rewrite preserves the frozen class.

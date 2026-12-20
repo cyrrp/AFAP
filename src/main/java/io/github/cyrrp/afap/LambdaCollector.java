@@ -9,7 +9,7 @@ public final class LambdaCollector {
     private LambdaCollector() {}
 
     public static synchronized void remember(Class<?> proxy, Class<?> host, byte[] code, boolean usesHandle) {
-        if (proxies != null && !usesHandle && host.getClassLoader() != null) proxies.put(proxy, new Object[]{host, code});
+        if (proxies != null && !usesHandle) proxies.put(proxy, new Object[]{host, code});
     }
 
     public static synchronized Object[] lookup(Class<?> proxy) {

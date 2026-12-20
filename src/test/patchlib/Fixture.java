@@ -10,13 +10,20 @@ public final class Fixture {
     public interface Target {}
 
     public static class Known implements Target {
-        public static Object state;
+        public static Object state, logger;
+        public static Class<?> proxy;
         private static int initial = 40;
         public int value() { return initial; }
     }
 
     public static class Late implements Target {
         public int value() { return 50; }
+    }
+
+    @Patch(target = @ClassMatch(typeName = "fixture.Optional"))
+    public static class OptionalHooks {
+        @After(target = @MethodMatch(methodName = "value"))
+        public static void add(AfterContext context) {}
     }
 
     @Patch(target = @ClassMatch(subtype = Target.class))

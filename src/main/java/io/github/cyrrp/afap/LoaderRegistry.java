@@ -13,11 +13,14 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.security.*;
 import java.security.cert.Certificate;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import static java.lang.constant.ConstantDescs.*;
 import static java.lang.invoke.MethodHandles.Lookup.ClassOption.*;
@@ -26,7 +29,8 @@ import static java.lang.invoke.MethodHandles.Lookup.ClassOption.*;
 public final class LoaderRegistry {
     private static final String JANINO = "com.genir.renderer.overrides.loading.MultiThreadedJaninoClassLoader";
     private static final String AI_CORE = "com.genir.aitweaks.launcher.loading.CoreLoader";
-    private static final int MAGIC = 0x41464c04;
+    private static final int MAGIC = 0x41464c05;
+    private static final int SYSTEM_PROXY = -2;
     private static final byte KIND_URL = 1, KIND_JANINO = 2, KIND_LOADER = 3;
     private static final Map<ClassLoader, Map<String, byte[]>> definitions = new WeakHashMap<>();
     private static volatile boolean recording;
@@ -74,8 +78,10 @@ public final class LoaderRegistry {
         if (!hook.installed) throw new IllegalStateException("Unsupported lambda factory on " + Runtime.version());
     }
 
-    static void remember(ClassLoader loader, String name, byte[] bytes) {
-        if (loader == ClassLoader.getSystemClassLoader() || loader.getClass().getName().equals(JANINO)) return;
+    static void remember(ClassLoader loader, String name, ProtectionDomain domain, byte[] bytes) {
+        if (loader.getClass().getName().equals(JANINO)) return;
+        if (loader == ClassLoader.getSystemClassLoader() && domain != null
+                && domain.getCodeSource() != null && !name.contains("$Proxy")) return;
         synchronized (definitions) {
             if (!recording) return;
             definitions.computeIfAbsent(loader, _ -> new HashMap<>()).put(name.replace('/', '.'), bytes);
@@ -215,6 +221,10 @@ public final class LoaderRegistry {
         }
     }
 
+    static Map<String, byte[]> scriptBytes(ClassLoader loader) throws ReflectiveOperationException {
+        return loader != null && loader.getClass().getName().equals(JANINO) ? scripts(loader) : Map.of();
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, byte[]> scripts(ClassLoader loader) throws ReflectiveOperationException {
         Field field = loader.getClass().getDeclaredField("bytecodeCache");
@@ -255,6 +265,15 @@ public final class LoaderRegistry {
         }
         out.writeInt(types.size());
         for (Class<?> type : types) {
+            // Proxy numbers and dynamic modules are JVM-local. Rebuild through the JDK cache
+            // even if a different proxy already occupies the captured name.
+            if (type.getClassLoader() == ClassLoader.getSystemClassLoader() && Proxy.isProxyClass(type)) {
+                out.writeInt(SYSTEM_PROXY);
+                Class<?>[] interfaces = type.getInterfaces();
+                out.writeInt(interfaces.length);
+                for (Class<?> iface : interfaces) out.writeInt(classId(iface));
+                continue;
+            }
             Object[] proxy = type.isHidden() ? LambdaCollector.lookup(type) : null;
             out.writeInt(proxy == null ? -1 : classId((Class<?>) proxy[0]));
             if (proxy != null) {
@@ -309,7 +328,12 @@ public final class LoaderRegistry {
         for (int i = 0; i < count; i++) {
             int host = in.readInt();
             Class<?> type;
-            if (host >= 0) {
+            if (host == SYSTEM_PROXY) {
+                Class<?>[] interfaces = new Class<?>[in.readInt()];
+                for (int j = 0; j < interfaces.length; j++) interfaces[j] = registry.resolveClass(in.readInt());
+                type = Proxy.newProxyInstance(ClassLoader.getSystemClassLoader(), interfaces,
+                        (_, _, _) -> { throw new UnsupportedOperationException(); }).getClass();
+            } else if (host >= 0) {
                 Class<?> owner = registry.resolveClass(host);
                 byte[] bytes = pool[in.readInt()];
                 type = trustedLookup().in(owner).defineHiddenClass(bytes, true, NESTMATE, STRONG).lookupClass();
@@ -425,10 +449,12 @@ public final class LoaderRegistry {
             for (Field field : owner.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers())) continue;
                 Class<?> ft = field.getType();
-                if (ft != Map.class && ft != java.util.concurrent.ConcurrentMap.class) continue;
+                if (ft != Map.class && ft != ConcurrentMap.class && ft != ConcurrentHashMap.class
+                        && ft != HashMap.class && ft != LinkedHashMap.class) continue;
                 long offset = u.objectFieldOffset(field);
                 if (u.getReference(result, offset) != null) continue;
-                var map = new java.util.concurrent.ConcurrentHashMap<Object, Object>();
+                Map<Object, Object> map = ft == LinkedHashMap.class ? new LinkedHashMap<>()
+                        : ft == HashMap.class ? new HashMap<>() : new ConcurrentHashMap<>();
                 u.putReference(result, offset, map);
                 if (owner.getName().equals(AI_CORE) && field.getName().equals("cache")) coreCaches.add(map);
                 tempMaps.computeIfAbsent(result, _ -> new ArrayList<>()).add(map);
@@ -493,9 +519,9 @@ public final class LoaderRegistry {
             } catch (ReflectiveOperationException e) {
                 throw new ClassNotFoundException(name, e);
             }
-            remember(loader, name, code);
             var domain = domains.computeIfAbsent(source,
                     url -> new ProtectionDomain(new CodeSource(url, (Certificate[]) null), null));
+            remember(loader, name, domain, code);
             Class<?> defined = Unsafe.getUnsafe().defineClass(name, code, 0, code.length, loader, domain);
             var maps = tempMaps.get(loader);
             if (maps != null) for (var map : maps) map.put(name, defined);

@@ -16,6 +16,7 @@ import patchlib.agent.spec.PatchHandlerSpec;
 import patchlib.api.PatchLibImpl;
 import patchlib.bytebuddy.agent.builder.AgentBuilder;
 import patchlib.bytebuddy.agent.builder.ResettableClassFileTransformer;
+import patchlib.bytebuddy.description.type.TypeDescription;
 import patchlib.bytebuddy.dynamic.ClassFileLocator;
 import patchlib.bytebuddy.pool.TypePool;
 import patchlib.bytebuddy.utility.JavaModule;
@@ -71,7 +72,7 @@ public final class PatchLibBridge {
     }
 
     static void fingerprint(Path dir, MessageDigest digest) throws IOException {
-        var version = Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(Files.readString(dir.resolve("mod_info.json")));
+        var version = Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(ProfileStore.readJson(dir.resolve("mod_info.json")));
         if (!version.find() || !version.group(1).equals("1.1.2"))
             throw new IOException("Unsupported PatchLib version in " + dir + " (expected 1.1.2)");
         verifyJar(dir.resolve("jars/PatchLibAgent.jar"), digest,
@@ -96,13 +97,13 @@ public final class PatchLibBridge {
             if (name.equals("patchlib.agent.patch.PatchInstaller") || name.equals("patchlib.agent.matchers.SubtypeIndex"))
                 throw new IOException("PatchLib installer loaded before AFAP");
             if (name.equals(AGENT) || name.equals("patchlib.PatchLibModPlugin")) {
-                if (profile.patchLib() == null || c.getClassLoader() != SYSTEM || !name.equals(AGENT))
+                if (c.getClassLoader() != SYSTEM || !name.equals(AGENT))
                     throw new IOException("Unexpected PatchLib runtime " + c);
                 attached = true;
             }
         }
         if (profile.patchLib() == null) {
-            if (attached) throw new IOException("PatchLib attached without enabled mod");
+            if (attached) AfapAgent.log("PatchLib agent attached, mod disabled");
             return;
         }
         if (!inst.isRetransformClassesSupported()) throw new IOException("PatchLib requires retransformation");
@@ -154,7 +155,7 @@ public final class PatchLibBridge {
     static byte[] hook(ClassLoader loader, String name, byte[] bytes) throws IOException {
         var bridge = active;
         if (name.equals("patchlib/agent/AgentMain") || name.equals("patchlib/PatchLibModPlugin")) {
-            if (bridge == null || name.equals("patchlib/agent/AgentMain") && loader != SYSTEM)
+            if (name.equals("patchlib/agent/AgentMain") ? loader != SYSTEM : bridge == null)
                 throw new IOException("Unexpected PatchLib class " + name);
         }
         if (bridge == null || !name.equals(INSTALLER)
@@ -275,6 +276,16 @@ public final class PatchLibBridge {
         }
     }
 
+    private void transformFailed(String name, ClassLoader loader, Throwable cause) {
+        String internal = name.replace('.', '/');
+        if (replay && !entries.containsKey(internal)) {
+            if (failedClasses.add(internal))
+                AfapAgent.log("PatchLib skipped unrecorded class " + name + " loader=" + loader + " " + cause);
+            return;
+        }
+        fail(name, loader, cause);
+    }
+
     private void fail(String name, ClassLoader loader, Throwable cause) {
         failedClasses.add(name.replace('.', '/'));
         var error = new IllegalStateException("PatchLib failed " + name + " loader=" + loader, cause);
@@ -338,7 +349,7 @@ public final class PatchLibBridge {
                 return known.bytes.clone();
             }
             byte[] output = original.transform(module, loader, name, type, domain, input);
-            if (failedClasses.contains(name)) return new byte[]{0};
+            if (failedClasses.contains(name)) return known == null ? null : new byte[]{0};
             if (output != null) {
                 live.incrementAndGet();
                 if (known != null && known.loader != loader)
@@ -349,16 +360,17 @@ public final class PatchLibBridge {
             }
             return output;
         } catch (Throwable e) {
-            fail(name, loader, e);
+            transformFailed(name, loader, e);
             // The JVM treats a transformer exception as a no-op. Reject the definition instead
             // of allowing a known target to execute unpatched, even after the menu has opened.
-            return new byte[]{0};
+            return known == null ? null : new byte[]{0};
         }
     }
 
     /** All references to the optional API live behind this linkage boundary. */
     public static final class Adapter {
         private static List<InstallationData> bound;
+        private static AgentBuilder.RawMatcher replayGate;
         private static Set<String> subtypes;
         private static DiscoveryData discovery;
         private static final String SCANNER = "classScanner";
@@ -412,12 +424,14 @@ public final class PatchLibBridge {
             if (b.replay) {
                 if (!specs.equals(PatchSiteRegistry.getHandlers()) || !subtypes.equals(Set.copyOf(b.plan.subtypes())))
                     throw new IllegalStateException("PatchLib handler order or index changed");
+                replayGate = GateMatcher.create(data, index);
                 restoreSites(b);
             }
         }
 
         private static void clear() {
             bound = null;
+            replayGate = null;
             discovery = null;
             subtypes = null;
         }
@@ -428,7 +442,7 @@ public final class PatchLibBridge {
             builder = builder.with(new AgentBuilder.Listener.Adapter() {
                 @Override public void onError(String name, ClassLoader loader, JavaModule module, boolean loaded, Throwable t) {
                     var current = active;
-                    if (current != null) current.fail(name, loader, t);
+                    if (current != null) current.transformFailed(name, loader, t);
                 }
             });
             if (!b.replay) {
@@ -455,6 +469,14 @@ public final class PatchLibBridge {
             }
         }
 
+        private static TypePool gatePool(ClassLoader loader) throws ReflectiveOperationException {
+            ClassFileLocator locator = ClassFileLocator.ForClassLoader.of(loader);
+            var scripts = LoaderRegistry.scriptBytes(loader);
+            if (!scripts.isEmpty())
+                locator = new ClassFileLocator.Compound(new ClassFileLocator.Simple(scripts), locator);
+            return TypePool.Default.WithLazyResolution.of(locator);
+        }
+
         // Mirror the cheap part of GateMatcher. Leave structural and Janino matching to Byte Buddy.
         private static void retransform(PatchLibBridge b) throws Exception {
             var candidates = new HashSet<>(subtypes);
@@ -466,6 +488,7 @@ public final class PatchLibBridge {
                 else structural = true;
             }
             ClassLoader script = subtype ? Global.getSettings().getScriptClassLoader() : null;
+            var pools = new IdentityHashMap<ClassLoader, TypePool>();
             var seen = new HashSet<Class<?>>();
             while (true) {
                 var batch = new ArrayList<Class<?>>();
@@ -480,6 +503,18 @@ public final class PatchLibBridge {
                         boolean scriptClass = script != null && script == type.getClassLoader();
                         if (!structural && !scriptClass && !candidates.contains(name)) continue;
                         if (IgnoreMatcher.isIgnored(name) || !b.inst.isModifiableClass(type)) continue;
+                        // Even a no-op retransformation can force verification of unrelated mod classes.
+                        // Recorded targets above remain mandatory. Check other candidates before JVMTI.
+                        ClassLoader loader = type.getClassLoader();
+                        var pool = pools.get(loader);
+                        if (pool == null) {
+                            pool = gatePool(loader);
+                            pools.put(loader, pool);
+                        }
+                        var resolution = pool.describe(name);
+                        var description = resolution.isResolved() ? resolution.resolve() : TypeDescription.ForLoadedType.of(type);
+                        if (!replayGate.matches(description, loader,
+                                JavaModule.ofType(type), type, type.getProtectionDomain())) continue;
                     }
                     batch.add(type);
                 }
@@ -499,7 +534,11 @@ public final class PatchLibBridge {
                 b.inst.retransformClasses(batch.toArray(Class<?>[]::new));
                 b.retransformed.addAndGet(batch.size());
             } catch (LinkageError | RuntimeException | UnmodifiableClassException e) {
-                if (batch.size() == 1) throw e;
+                if (batch.size() == 1) {
+                    Class<?> type = batch.getFirst();
+                    b.fail(type.getName(), type.getClassLoader(), e);
+                    throw e;
+                }
                 int mid = batch.size() / 2;
                 apply(b, batch.subList(0, mid));
                 apply(b, batch.subList(mid, batch.size()));

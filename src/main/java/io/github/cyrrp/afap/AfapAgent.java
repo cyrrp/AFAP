@@ -88,12 +88,13 @@ public final class AfapAgent {
                 if (changes.isEmpty()) mode = Mode.CAPTURE;
                 else reload = changes.get();
             }
+            // Luna may still turn a published profile into a capture. Only hook the factory after that decision.
+            LoaderRegistry.installLambdaCapture(inst, mode == Mode.CAPTURE);
             PatchLibBridge.prepare(profile, inst, store, mode);
             long elapsed = System.nanoTime() - start;
             log(mode + " preflightMs=" + elapsed / 1e6 + " profile=" + fingerprint);
             boolean capture = mode == Mode.CAPTURE;
             store.openMedia(capture);
-            LoaderRegistry.installLambdaCapture(inst, capture);
             if (capture) {
                 WarmCapture.start(store, config);
                 GpuSnapshot.start(store);
@@ -217,6 +218,7 @@ public final class AfapAgent {
             var registry = classes.get();
             if (progress != null) progress.phase = RestoreOverlay.HEAP;
             HeapSnapshot.restore(image.heap, registry);
+            GpuSnapshot.restoreFrTextures();
             verifyCodex();
             PatchLibBridge.restore(registry);
             try { LunaTracker.reload(registry, reload); }

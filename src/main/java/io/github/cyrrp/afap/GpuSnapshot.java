@@ -1,7 +1,9 @@
 package io.github.cyrrp.afap;
 
 import java.io.*;
+import java.lang.reflect.Field;
 import java.nio.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.IntSupplier;
@@ -31,6 +33,11 @@ public final class GpuSnapshot {
     private static volatile IOException failure;
     private static ProfileStore store;
     private static ByteBuffer scratch;
+    // FR may reserve a GL name with no pixels until the first bind. Keep its callbacks
+    // in the heap graph, without capturing the context, worker pool or render thread.
+    private record FrTextures(Object[] states, Map<Integer, ?> callbacks, int managed, int loaded,
+                              int[] targets, Map<Integer, ?> parameters) {}
+    private static FrTextures frTextures;
 
     private GpuSnapshot() {}
 
@@ -41,6 +48,7 @@ public final class GpuSnapshot {
 
     static synchronized void stopCapture() {
         recording = false;
+        frTextures = null;
         store = null;
         textures.clear();
         buffers.clear();
@@ -70,10 +78,73 @@ public final class GpuSnapshot {
         for (int i = ids.position(); i < ids.limit(); i++) delete(ids.get(i));
     }
 
-    private static Object field(Object owner, String name) throws ReflectiveOperationException {
+    private static Field member(Object owner, String name) throws NoSuchFieldException {
         var field = owner.getClass().getDeclaredField(name);
         field.setAccessible(true);
-        return field.get(owner);
+        return field;
+    }
+
+    private static Object field(Object owner, String name) throws ReflectiveOperationException {
+        return member(owner, name).get(owner);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<Integer, Object> textureMap(Object owner, String name) throws ReflectiveOperationException {
+        return (Map<Integer, Object>) field(owner, name);
+    }
+
+    static Field textureRoot() throws NoSuchFieldException {
+        return GpuSnapshot.class.getDeclaredField("frTextures");
+    }
+
+    private static Object optionalField(Object context, String name) throws ReflectiveOperationException {
+        try { return field(context, name); }
+        catch (NoSuchFieldException absent) { return null; }
+    }
+
+    static void captureFrTextures(Object context) throws ReflectiveOperationException {
+        frTextures = null;
+        Object manager = optionalField(context, "textureManager");
+        if (manager == null) return;
+        Object tracker = optionalField(context, "textureTracker");
+        frTextures = new FrTextures(((Object[]) field(manager, "texturesState")).clone(),
+                new HashMap<>(textureMap(manager, "loadersCache")),
+                (int) field(manager, "managedNumber"), (int) field(manager, "loadedNumber"),
+                tracker == null ? null : ((int[]) field(tracker, "textureTargets")).clone(),
+                tracker == null ? null : new HashMap<>(textureMap(tracker, "parameterCache")));
+        AfapAgent.log("FR captured lazyTextures=" + frTextures.callbacks.size());
+    }
+
+    static void restoreFrTextures() throws ReflectiveOperationException {
+        if (frTextures != null) restoreFrTextures(currentContext());
+    }
+
+    static void restoreFrTextures(Object context) throws ReflectiveOperationException {
+        var saved = frTextures;
+        frTextures = null;
+        if (saved == null) return;
+        Object manager = optionalField(context, "textureManager");
+        if (manager == null) return;
+        var callbacks = textureMap(manager, "loadersCache");
+        callbacks.clear();
+        callbacks.putAll(saved.callbacks);
+        member(manager, "texturesState").set(manager, saved.states);
+        member(manager, "managedNumber").setInt(manager, saved.managed);
+        member(manager, "loadedNumber").setInt(manager, saved.loaded);
+        filter(context, "texGenerator", callbacks.keySet());
+        Object tracker = optionalField(context, "textureTracker");
+        int count = 0;
+        if (tracker != null) {
+            var parameters = textureMap(tracker, "parameterCache");
+            if (saved.targets != null) {
+                parameters.clear();
+                parameters.putAll(saved.parameters);
+                member(tracker, "textureTargets").set(tracker, saved.targets);
+            }
+            filter(context, "texGenerator", parameters.keySet());
+            count = parameters.size();
+        }
+        AfapAgent.log("FR restored lazyTextures=" + callbacks.size() + " parameters=" + count);
     }
 
     private static void filter(Object context, String name, Set<Integer> reserved) throws ReflectiveOperationException {
@@ -126,7 +197,7 @@ public final class GpuSnapshot {
     static void capture() throws Exception {
         var data = new ByteArrayOutputStream();
         var out = new DataOutputStream(data);
-        render(() -> {
+        Object context = render(() -> {
             recording = false;
             if (failure != null) throw failure;
             if (textures.isEmpty()) throw new IOException("Missing texture hooks");
@@ -138,6 +209,7 @@ public final class GpuSnapshot {
             saveFrames(out);
             return null;
         });
+        captureFrTextures(context);
         store.writeBlob("gpu", data.toByteArray());
         report();
     }
@@ -188,11 +260,12 @@ public final class GpuSnapshot {
                 switch (arg) {
                     case Integer i -> out.writeInt(i);
                     case Float f -> out.writeFloat(f);
-                    case CharSequence s -> out.writeUTF(s.toString());
+                    case CharSequence s -> writeText(out, method, s.toString());
+                    case CharSequence[] parts -> writeText(out, method, String.join("", parts));
                     case ByteBuffer b -> {
                         byte[] bytes = new byte[b.remaining()];
                         b.duplicate().get(bytes);
-                        out.writeUTF(new String(bytes, java.nio.charset.StandardCharsets.UTF_8).replace("\0", ""));
+                        writeText(out, method, new String(bytes, StandardCharsets.UTF_8).replace("\0", ""));
                     }
                     default -> throw new IOException("Unsupported " + method + " argument " + arg.getClass());
                 }
@@ -201,6 +274,22 @@ public final class GpuSnapshot {
         } catch (IOException e) {
             failure = e;
         }
+    }
+
+    private static void writeText(DataOutputStream out, String method, String text) throws IOException {
+        if (!method.equals("glShaderSource")) {
+            out.writeUTF(text);
+            return;
+        }
+        byte[] source = text.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(source.length);
+        out.write(source);
+    }
+
+    static String readShaderSource(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        if (length < 0 || length > in.available()) throw new IOException("Invalid shader length");
+        return new String(in.readNBytes(length), StandardCharsets.UTF_8);
     }
 
     private static void exact(int actual, int expected) throws IOException {
@@ -214,7 +303,7 @@ public final class GpuSnapshot {
             switch (op) {
                 case "glCreateProgram" -> exact(glCreateProgram(), id);
                 case "glCreateShader" -> exact(glCreateShader(id), in.readInt());
-                case "glShaderSource" -> glShaderSource(id, in.readUTF());
+                case "glShaderSource" -> glShaderSource(id, readShaderSource(in));
                 case "glCompileShader" -> {
                     glCompileShader(id);
                     if (glGetShaderi(id, GL_COMPILE_STATUS) == 0) throw new IOException(glGetShaderInfoLog(id, 4096));

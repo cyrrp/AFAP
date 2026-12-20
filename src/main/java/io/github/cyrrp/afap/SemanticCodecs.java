@@ -14,6 +14,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.logging.LogManager;
+import java.util.logging.Logger;
 
 /** Values that require a constructor, canonical identity or a process-local resource. */
 final class SemanticCodecs {
@@ -21,7 +23,8 @@ final class SemanticCodecs {
             LOADER = -15, WEAK_LOADER = -16, LOCALE = -17, PATH = -18, CALENDAR = -19,
             COLOR = -20, BUFFER = -21, THREAD = -22, POOL = -23, FUTURE = -24, LAZY = -25,
             SINGLETON = -26, BOOLEAN = -27, LOGGER = -28, PATTERN = -29,
-            WEAK_REF = -30, SOFT_REF = -31, PHANTOM_REF = -32, QUEUE = -33;
+            WEAK_REF = -30, SOFT_REF = -31, PHANTOM_REF = -32, QUEUE = -33, JUL_LOGGER = -34,
+            CONSTRUCTOR = -35, ROOT_LOGGER = -36, LOG_MANAGER = -37;
     private static final Unsafe U = Unsafe.getUnsafe();
 
     private static final long QUEUE_OFFSET = U.objectFieldOffset(Reference.class, "queue");
@@ -32,6 +35,15 @@ final class SemanticCodecs {
                          long deadline)
             throws IOException, ReflectiveOperationException {
         switch (value) {
+            // JUL's manager, handler streams and LoggerWeakRef instances belong to this JVM.
+            // An empty name identifies the root logger, while null means anonymous.
+            case LogManager _ -> out.writeInt(LOG_MANAGER);
+            case Logger logger when logger.getClass().getModule() == Logger.class.getModule() -> {
+                out.writeInt(JUL_LOGGER);
+                String name = logger.getName();
+                out.writeBoolean(name != null);
+                if (name != null) out.writeUTF(name);
+            }
             case java.util.regex.Pattern pattern -> {
                 out.writeInt(PATTERN);
                 out.writeUTF(pattern.pattern());
@@ -64,8 +76,12 @@ final class SemanticCodecs {
                 out.writeInt(METHOD);
                 member(out, registry, method);
                 out.writeInt(registry.classId(method.getReturnType()));
-                out.writeInt(method.getParameterCount());
-                for (Class<?> param : method.getParameterTypes()) out.writeInt(registry.classId(param));
+                writeParameters(out, registry, method);
+            }
+            case Constructor<?> constructor -> {
+                out.writeInt(CONSTRUCTOR);
+                out.writeInt(registry.classId(constructor.getDeclaringClass()));
+                writeParameters(out, registry, constructor);
             }
             case ClassLoader loader -> {
                 out.writeInt(LOADER);
@@ -119,8 +135,9 @@ final class SemanticCodecs {
                 out.writeInt(THREAD);
             }
             case ThreadPoolExecutor pool -> {
-                if (!pool.getQueue().isEmpty() || pool.getActiveCount() != 0) throw new IOException("Busy executor");
+                awaitIdle(pool, deadline);
                 out.writeInt(POOL);
+                out.writeBoolean(pool instanceof ScheduledThreadPoolExecutor);
                 out.writeInt(pool.getCorePoolSize());
                 out.writeInt(pool.getMaximumPoolSize());
                 out.writeLong(pool.getKeepAliveTime(TimeUnit.NANOSECONDS));
@@ -145,6 +162,11 @@ final class SemanticCodecs {
                     out.writeInt(id.applyAsInt(((Supplier<?>) value).get()));
                     return true;
                 }
+                if (value.getClass().getName().equals("org.apache.log4j.spi.RootLogger")) {
+                    out.writeInt(ROOT_LOGGER);
+                    out.writeInt(registry.classId(value.getClass()));
+                    return true;
+                }
                 if (value.getClass().getName().equals("org.apache.log4j.Logger")) {
                     out.writeInt(LOGGER);
                     out.writeInt(registry.classId(value.getClass()));
@@ -158,6 +180,30 @@ final class SemanticCodecs {
             }
         }
         return true;
+    }
+
+    private static void writeParameters(DataOutputStream out, LoaderRegistry registry, Executable method) throws IOException {
+        out.writeInt(method.getParameterCount());
+        for (Class<?> param : method.getParameterTypes()) out.writeInt(registry.classId(param));
+    }
+
+    private static Class<?>[] readParameters(DataInputStream in, LoaderRegistry registry) throws IOException {
+        Class<?>[] params = new Class<?>[in.readInt()];
+        for (int i = 0; i < params.length; i++) params[i] = registry.resolveClass(in.readInt());
+        return params;
+    }
+
+    static void awaitIdle(ThreadPoolExecutor pool, long deadline) throws IOException {
+        while (!pool.getQueue().isEmpty() || pool.getActiveCount() != 0) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) throw new IOException("Busy executor");
+            try {
+                TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(2)));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for executor", interrupted);
+            }
+        }
     }
 
     // Mod update checks can still be finishing when the loader returns.
@@ -180,6 +226,9 @@ final class SemanticCodecs {
     static Object read(int tag, DataInputStream in, LoaderRegistry registry, Object[] graph,
                        List<Runnable> completions, Thread main) throws IOException, ReflectiveOperationException {
         return switch (tag) {
+            case LOG_MANAGER -> LogManager.getLogManager();
+            case ROOT_LOGGER -> registry.resolveClass(in.readInt()).getMethod("getRootLogger").invoke(null);
+            case JUL_LOGGER -> in.readBoolean() ? Logger.getLogger(in.readUTF()) : Logger.getAnonymousLogger();
             case PATTERN -> java.util.regex.Pattern.compile(in.readUTF(), in.readInt());
             case LOGGER -> registry.resolveClass(in.readInt()).getMethod("getLogger", String.class).invoke(null, in.readUTF());
             case STRING -> {
@@ -207,13 +256,18 @@ final class SemanticCodecs {
                 Class<?> owner = registry.resolveClass(in.readInt());
                 String name = in.readUTF();
                 Class<?> result = registry.resolveClass(in.readInt());
-                Class<?>[] params = new Class<?>[in.readInt()];
-                for (int i = 0; i < params.length; i++) params[i] = registry.resolveClass(in.readInt());
+                Class<?>[] params = readParameters(in, registry);
                 Method method = Arrays.stream(owner.getDeclaredMethods()).filter(m -> m.getName().equals(name)
                         && m.getReturnType() == result && Arrays.equals(m.getParameterTypes(), params))
                         .findFirst().orElseThrow(() -> new NoSuchMethodException(name));
                 method.trySetAccessible();
                 yield method;
+            }
+            case CONSTRUCTOR -> {
+                Class<?> owner = registry.resolveClass(in.readInt());
+                var constructor = owner.getDeclaredConstructor(readParameters(in, registry));
+                constructor.trySetAccessible();
+                yield constructor;
             }
             case SINGLETON -> constant(registry.resolveClass(in.readInt()).getDeclaredField(in.readUTF()));
             case LOADER -> registry.loader(in.readInt());
@@ -244,11 +298,19 @@ final class SemanticCodecs {
             case BUFFER -> readBuffer(in);
             case THREAD -> main;
             case POOL -> {
+                boolean scheduled = in.readBoolean();
                 int core = in.readInt(), max = in.readInt();
                 long keepAlive = in.readLong();
                 int capacity = in.readInt();
-                var pool = new ThreadPoolExecutor(core, max, keepAlive, TimeUnit.NANOSECONDS,
-                        capacity == 0 ? new SynchronousQueue<>() : new LinkedBlockingQueue<>(capacity));
+                ThreadPoolExecutor pool;
+                if (scheduled) {
+                    pool = new ScheduledThreadPoolExecutor(core);
+                    pool.setMaximumPoolSize(max);
+                    pool.setKeepAliveTime(keepAlive, TimeUnit.NANOSECONDS);
+                } else {
+                    pool = new ThreadPoolExecutor(core, max, keepAlive, TimeUnit.NANOSECONDS,
+                            capacity == 0 ? new SynchronousQueue<>() : new LinkedBlockingQueue<>(capacity));
+                }
                 pool.allowCoreThreadTimeOut(in.readBoolean());
                 if (in.readBoolean()) pool.shutdown();
                 yield pool;
@@ -348,19 +410,31 @@ final class SemanticCodecs {
     }
 
     private static void writeBuffer(DataOutputStream out, Buffer buffer) throws IOException {
-        ByteOrder order = switch (buffer) {
-            case ByteBuffer b -> b.order();
-            case IntBuffer b -> b.order();
-            case FloatBuffer b -> b.order();
-            default -> throw new IOException("Unsupported buffer " + buffer);
-        };
         out.writeInt(BUFFER);
-        out.writeByte(buffer instanceof ByteBuffer ? 'B' : buffer instanceof IntBuffer ? 'I' : 'F');
+        ByteOrder order;
+        switch (buffer) {
+            case ByteBuffer b -> { out.writeByte('B'); order = b.order(); }
+            case IntBuffer b -> { out.writeByte('I'); order = b.order(); }
+            case FloatBuffer b -> { out.writeByte('F'); order = b.order(); }
+            case ShortBuffer b -> { out.writeByte('S'); order = b.order(); }
+            case CharBuffer b -> { out.writeByte('C'); order = b.order(); }
+            case LongBuffer b -> { out.writeByte('J'); order = b.order(); }
+            case DoubleBuffer b -> { out.writeByte('D'); order = b.order(); }
+            default -> throw new IOException("Unsupported buffer " + buffer);
+        }
         out.writeBoolean(buffer.isDirect());
         out.writeBoolean(buffer.isReadOnly());
         out.writeBoolean(order == ByteOrder.LITTLE_ENDIAN);
         out.writeInt(buffer.position());
         out.writeInt(buffer.limit());
+        if (buffer instanceof CharBuffer chars && !chars.isDirect() && !chars.hasArray()) {
+            // A CharSequence-backed buffer has no addressable memory segment.
+            var copy = ByteBuffer.allocate(Math.multiplyExact(chars.capacity(), Character.BYTES)).order(order);
+            copy.asCharBuffer().put(chars.duplicate().clear());
+            out.writeInt(copy.capacity());
+            out.write(copy.array());
+            return;
+        }
         var bytes = MemorySegment.ofBuffer(buffer.duplicate().clear());
         out.writeInt(Math.toIntExact(bytes.byteSize()));
         out.write(bytes.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE));
@@ -380,6 +454,10 @@ final class SemanticCodecs {
             case 'B' -> data;
             case 'I' -> data.asIntBuffer();
             case 'F' -> data.asFloatBuffer();
+            case 'S' -> data.asShortBuffer();
+            case 'C' -> data.asCharBuffer();
+            case 'J' -> data.asLongBuffer();
+            case 'D' -> data.asDoubleBuffer();
             default -> throw new IOException("Unknown buffer type");
         };
         return result.limit(limit).position(position);

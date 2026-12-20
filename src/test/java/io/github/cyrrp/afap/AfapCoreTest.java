@@ -36,12 +36,15 @@ public final class AfapCoreTest {
         try {
             var config = fixture(dir);
             malformedJars(config);
+            ddsCache(config);
             profiles(config);
             luna(config);
             warm(config);
             loaders(config);
             customUrlLoaders(config);
             futures();
+            shaders();
+            lazyTextures(config);
             heap(config);
             System.out.println("PASS all AFAP core tests");
         } finally {
@@ -104,13 +107,45 @@ public final class AfapCoreTest {
         assert original.equals(ProfileStore.fingerprint(config, FLAGS));
         // .build directories and missing enabled mod IDs are ignored instead of failing startup.
         Path buildJar = Files.createDirectories(config.gameDir().resolve("mods/Demo Mod/.build")).resolve("fake.jar");
+        var scriptKey = ProfileStore.scriptKey(config);
         Files.writeString(buildJar, "not-a-zip");
         assert original.equals(ProfileStore.fingerprint(config, FLAGS));
+        assert scriptKey.equals(ProfileStore.scriptKey(config));
         Files.delete(buildJar);
-        Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[\"demo\",\"missing_mod_id\"]}");
+        Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[\"demo\",\"missing_mod_id\",\"patchlib\"]}");
         assert original.equals(ProfileStore.fingerprint(config, FLAGS));
         Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[\"demo\"]}");
         System.out.println("PASS malformed JARs, .build skip, and missing enabled mod tolerance");
+    }
+
+    private static void ddsCache(AfapConfig config) throws Exception {
+        String key = "com.fs.starfarer.settings.paths.mods";
+        Path mods = Files.createDirectory(config.gameDir().resolve("alternate"));
+        Path enabled = Files.writeString(mods.resolve("enabled_mods.json"), "{\"enabledMods\":[]}");
+        Files.write(enabled, new byte[]{(byte) 0xff}, StandardOpenOption.APPEND);
+        System.setProperty(key, "../alternate");
+        try {
+            String missing = ProfileStore.fingerprint(config, FLAGS);
+            Path dds = Files.createDirectory(mods.resolve("DDSCache"));
+            String empty = ProfileStore.fingerprint(config, FLAGS);
+            assert !missing.equals(empty);
+            Path file = Files.writeString(dds.resolve("ship.dds"), "one");
+            String first = ProfileStore.fingerprint(config, FLAGS);
+            assert !first.equals(empty);
+            Files.writeString(file, "changed");
+            String changed = ProfileStore.fingerprint(config, FLAGS);
+            assert !first.equals(changed);
+            Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(1234567890000L));
+            String touched = ProfileStore.fingerprint(config, FLAGS);
+            assert !touched.equals(changed);
+            Files.delete(file);
+            assert empty.equals(ProfileStore.fingerprint(config, FLAGS));
+            Files.delete(dds);
+            assert missing.equals(ProfileStore.fingerprint(config, FLAGS));
+        } finally {
+            System.clearProperty(key);
+        }
+        System.out.println("PASS DDSCache creation, edits, mtime and removal under custom mods path");
     }
 
     private static void profiles(AfapConfig config) throws Exception {
@@ -491,6 +526,14 @@ public final class AfapCoreTest {
         FutureTask<Object> failure = new FutureTask<>(() -> { throw new IOException("expected"); });
         ComponentColorModel color = new ComponentColorModel(ColorSpace.getInstance(ColorSpace.CS_sRGB),
                 true, false, Transparency.TRANSLUCENT, DataBuffer.TYPE_BYTE);
+        Constructor<?> constructor = StringBuilder.class.getDeclaredConstructor(int.class);
+        java.util.logging.LogManager manager = java.util.logging.LogManager.getLogManager();
+        ScheduledExecutorService scheduled = new ScheduledThreadPoolExecutor(2);
+        ShortBuffer shorts = ShortBuffer.wrap(new short[]{1, -2, 3}).position(1);
+        CharBuffer text = CharBuffer.wrap("abc\u03bb").position(1).limit(3);
+        CharBuffer chars = ByteBuffer.allocateDirect(6).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer().put(1, 'X');
+        LongBuffer longs = LongBuffer.wrap(new long[]{Long.MIN_VALUE, 42});
+        DoubleBuffer doubles = ByteBuffer.allocateDirect(16).asDoubleBuffer().put(0, -0.75).asReadOnlyBuffer();
         Thread mainThread = Thread.currentThread();
         ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 3, 5, TimeUnit.SECONDS, new LinkedBlockingQueue<>(8));
         ByteBuffer bytes = ByteBuffer.allocateDirect(8).order(ByteOrder.LITTLE_ENDIAN);
@@ -504,7 +547,11 @@ public final class AfapCoreTest {
         WeakReference<SoftReference<Node>> chain;
         PhantomReference<Node> phantom;
         WeakReference<Node> cleared = new WeakReference<>(null);
+        java.util.logging.Logger logger = java.util.logging.Logger.getLogger("afap.test");
+        java.util.logging.Logger rootLogger = java.util.logging.Logger.getLogger("");
+        java.util.logging.Logger anonymous = java.util.logging.Logger.getAnonymousLogger();
         IntUnaryOperator op = plus(41);
+        Comparator<String> byLength = Comparator.comparing(String::length);
         Method method;
         Field field;
         Class<?> type = int[][].class;
@@ -557,7 +604,91 @@ public final class AfapCoreTest {
         Thread.startVirtualThread(task);
         assert SemanticCodecs.awaitCompletion(task, System.nanoTime() + TimeUnit.SECONDS.toNanos(5)) == Future.State.SUCCESS;
         assert task.resultNow() == 42;
+        try (var pool = new ScheduledThreadPoolExecutor(1)) {
+            var pending = pool.schedule(() -> 42, 1, TimeUnit.DAYS);
+            try {
+                SemanticCodecs.awaitIdle(pool, System.nanoTime());
+                throw new AssertionError("Captured a busy pool");
+            } catch (IOException expected) {
+                assert expected.getMessage().contains("Busy executor");
+            } finally {
+                pending.cancel(false);
+                pool.purge();
+            }
+            pool.schedule(() -> 42, 10, TimeUnit.MILLISECONDS);
+            SemanticCodecs.awaitIdle(pool, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+        }
         System.out.println("PASS asynchronous task completion and timeout");
+    }
+
+    private static void shaders() throws Exception {
+        String source = "\u03bb".repeat(40000);
+        GpuSnapshot.start(null);
+        GpuSnapshot.record(0, "glShaderSource", new Object[]{11, new CharSequence[]{"prefix", source}});
+        var field = GpuSnapshot.class.getDeclaredField("commands");
+        field.setAccessible(true);
+        var bytes = (ByteArrayOutputStream) field.get(null);
+        var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+        assert in.readUTF().equals("glShaderSource") && in.readInt() == 11;
+        assert GpuSnapshot.readShaderSource(in).equals("prefix" + source) && in.available() == 0;
+        GpuSnapshot.stopCapture();
+        System.out.println("PASS multi-part shader source over 64 KiB");
+    }
+
+    private static void lazyTextures(AfapConfig config) throws Exception {
+        class Manager {
+            String[] texturesState = {null, "unloaded", "loaded"};
+            Map<Integer, IntUnaryOperator> loadersCache = new HashMap<>();
+            int managedNumber, loadedNumber;
+            Thread worker = new Thread();
+        }
+        class Tracker {
+            int[] textureTargets = {0, 3553, 3552};
+            Map<Integer, Integer> parameterCache = new ConcurrentHashMap<>();
+        }
+        class Generator {
+            List<Integer> cache = new ArrayList<>(List.of(1, 2, 3));
+        }
+        record Context(Manager textureManager, Tracker textureTracker, Generator texGenerator) {}
+        record Legacy(Manager textureManager, Generator texGenerator) {}
+        var source = new Context(new Manager(), new Tracker(), new Generator());
+        source.textureManager.managedNumber = 3;
+        source.textureManager.loadedNumber = 2;
+        source.textureManager.loadersCache.put(1, plus(7));
+        source.textureTracker.parameterCache.put(2, 512);
+        var root = GpuSnapshot.textureRoot();
+        try (var store = new ProfileStore(config, "fr-textures")) {
+            GpuSnapshot.captureFrTextures(source);
+            source.textureManager.texturesState[1] = "changed";
+            source.textureManager.loadersCache.clear();
+            source.textureTracker.textureTargets[1] = -1;
+            source.textureTracker.parameterCache.clear();
+            HeapSnapshot.capture(store, new LoaderRegistry(GAME), root);
+            store.publish();
+            GpuSnapshot.stopCapture();
+            HeapSnapshot.restore(store, LoaderRegistry.restore(store, GAME), root);
+            var fresh = new Context(new Manager(), new Tracker(), new Generator());
+            Thread worker = fresh.textureManager.worker;
+            GpuSnapshot.restoreFrTextures(fresh);
+            assert fresh.textureManager.worker == worker;
+            assert fresh.textureManager.managedNumber == 3 && fresh.textureManager.loadedNumber == 2;
+            assert fresh.textureManager.texturesState != source.textureManager.texturesState;
+            assert fresh.textureManager.texturesState[1].equals("unloaded");
+            assert fresh.textureManager.loadersCache.get(1).applyAsInt(2) == 9;
+            assert fresh.textureTracker.textureTargets != source.textureTracker.textureTargets;
+            assert fresh.textureTracker.textureTargets[1] == 3553 && fresh.textureTracker.parameterCache.get(2) == 512;
+            assert fresh.texGenerator.cache.equals(List.of(3));
+            GpuSnapshot.captureFrTextures(new Legacy(fresh.textureManager, new Generator()));
+            var legacy = new Context(new Manager(), null, new Generator());
+            GpuSnapshot.restoreFrTextures(legacy);
+            assert legacy.textureManager.loadersCache.get(1) == fresh.textureManager.loadersCache.get(1);
+            assert legacy.texGenerator.cache.equals(List.of(2, 3));
+            GpuSnapshot.captureFrTextures(legacy);
+            GpuSnapshot.captureFrTextures(new Legacy(null, new Generator()));
+            GpuSnapshot.restoreFrTextures(source);
+            assert source.textureManager.loadersCache.isEmpty();
+        }
+        System.out.println("PASS deferred texture callbacks and parameters with fresh FR workers");
     }
 
     private static void heap(AfapConfig config) throws Exception {
@@ -602,6 +733,16 @@ public final class AfapCoreTest {
             assert state.task.isDone() && state.task.get() == state.key;
             assert state.failure.exceptionNow() instanceof IOException && state.failure.exceptionNow().getMessage().equals("expected");
             assert state.color.equals(original.color);
+            assert state.constructor.equals(original.constructor);
+            assert ((StringBuilder) state.constructor.newInstance(34)).capacity() == 34;
+            assert state.manager == java.util.logging.LogManager.getLogManager();
+            assert state.scheduled instanceof ScheduledThreadPoolExecutor scheduler && scheduler.getCorePoolSize() == 2;
+            assert state.scheduled.schedule(() -> 7, 0, TimeUnit.MILLISECONDS).get() == 7;
+            assert state.shorts.position() == 1 && state.shorts.get() == -2;
+            assert state.text.isReadOnly() && state.text.toString().equals("bc") && state.text.clear().equals(original.text.duplicate().clear());
+            assert state.chars.isDirect() && state.chars.order() == ByteOrder.LITTLE_ENDIAN && state.chars.get(1) == 'X';
+            assert state.longs.get() == Long.MIN_VALUE && state.longs.get() == 42;
+            assert state.doubles.isDirect() && state.doubles.isReadOnly() && state.doubles.get() == -0.75;
             assert state.mainThread == Thread.currentThread();
             assert state.pool != original.pool && state.pool.getCorePoolSize() == 1 && state.pool.getMaximumPoolSize() == 3;
             assert state.pool.allowsCoreThreadTimeOut() && state.pool.getQueue().remainingCapacity() == 8;
@@ -611,6 +752,10 @@ public final class AfapCoreTest {
             assert state.floats.isDirect() && state.floats.position() == 2 && state.floats.limit() == 5;
             assert state.floats.get(2) == 1.25f && state.floats.clear().get(7) == -99.5f;
             assert state.loader != original.loader && state.weakLoader.get() == state.loader;
+            assert state.logger == original.logger && state.rootLogger == original.rootLogger;
+            assert state.anonymous != original.anonymous && state.anonymous.getName() == null;
+            assert state.anonymous.getParent() == state.rootLogger;
+            System.out.println("PASS process-local JUL named, root and anonymous loggers");
             assert state.weakNode.get() == state.nodes[9999] && state.softNode.get() == state.nodes[7777];
             assert state.chain.get() == state.softNode && state.cleared.get() == null;
             assert state.phantom.refersTo(null) && state.queue != original.queue && state.queue.poll() == null;
@@ -620,6 +765,11 @@ public final class AfapCoreTest {
             assert state.marker == Sentinel.INSTANCE && state.method.equals(original.method) && state.field.equals(original.field);
             assert state.kind == AUDIO && state.type == original.type;
             assert state.op.getClass() != original.op.getClass() && state.op.applyAsInt(1) == 42;
+            assert original.byLength.getClass().isHidden() && original.byLength.getClass().getClassLoader() == null;
+            assert state.byLength.getClass() != original.byLength.getClass();
+            assert state.byLength.getClass().isHidden() && state.byLength.getClass().getClassLoader() == null;
+            assert state.byLength.compare("z", "aa") < 0 && state.byLength.compare("abc", "xyz") == 0;
+            System.out.println("PASS bootstrap Comparator.comparing with application key extractor");
             System.out.println("PASS parallel heap, semantic codecs, indexed rehash and captured lambda");
 
             version = -1;
@@ -642,9 +792,11 @@ public final class AfapCoreTest {
             System.out.println("PASS schema and reference mismatch before any static write");
         } finally {
             original.pool.shutdown();
+            original.scheduled.shutdown();
             ((URLClassLoader) original.loader).close();
             if (state != null) {
                 state.pool.shutdown();
+                state.scheduled.shutdown();
                 ((URLClassLoader) state.loader).close();
             }
         }
@@ -654,7 +806,7 @@ public final class AfapCoreTest {
     private static Class<?> customLoadedClass;
 
     public static final class CustomCoreLoader extends URLClassLoader {
-        private final Map<String, Class<?>> cache = new LinkedHashMap<>();
+        private final ConcurrentHashMap<String, Class<?>> cache = new ConcurrentHashMap<>();
 
         public CustomCoreLoader() throws MalformedURLException {
             super(new URL[]{Path.of(".").toUri().toURL()}, ClassLoader.getSystemClassLoader());
@@ -719,6 +871,7 @@ public final class AfapCoreTest {
             customLoadedClass = null;
             int beforeRestore = CustomBootstrapLoader.ctorCalls;
             var registry = LoaderRegistry.restore(store, GAME);
+            assert registry.restoredClass(Script.class.getName()).getClassLoader().loadClass(String.class.getName()) == String.class;
             HeapSnapshot.restore(store, registry, roots);
             assert CustomBootstrapLoader.ctorCalls == beforeRestore;
             assert customLoaderRoot != null && customLoaderRoot != original;

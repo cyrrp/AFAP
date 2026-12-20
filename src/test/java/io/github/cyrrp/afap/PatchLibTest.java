@@ -10,6 +10,10 @@ import patchlib.api.query.ClassQuery;
 
 import java.io.IOException;
 import java.lang.instrument.Instrumentation;
+import java.lang.instrument.ClassFileTransformer;
+import java.security.ProtectionDomain;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 import java.lang.reflect.*;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -72,14 +76,14 @@ public final class PatchLibTest {
         }
         game = Path.of(System.getProperty("afap.gameDir"));
         mod = game.resolve("mods/PatchLib");
-        if (mode.equals("disabled")) {
+        if (mode.equals("disabled") || mode.equals("orphan")) {
+            assert mode.equals("orphan") == (System.getProperty("PatchLib_AgentAttached") != null);
             assert agent("mode") == AfapAgent.Mode.CAPTURE;
             assert field(PatchLibBridge.class, null, "active") == null;
             return;
         }
         if (!mode.equals("capture") && !mode.equals("restore") && !mode.equals("collision")) {
             assert !AfapAgent.isActive();
-            assert mode.equals("orphan") == (System.getProperty("PatchLib_AgentAttached") != null);
             var log = Files.readString(Path.of(args[1]));
             assert log.contains("PASS_THROUGH") && log.contains("PatchLib") : log;
             if (mode.equals("corrupt")) assert log.contains("quarantined") : log;
@@ -108,6 +112,9 @@ public final class PatchLibTest {
                 assert !HeapSnapshot.initialized(inst).contains(plugin);
                 var known = loader.loadClass(KNOWN);
                 assert value(known) == 42;
+                known.getField("proxy").set(null, Proxy.newProxyInstance(SYSTEM,
+                        new Class<?>[]{Runnable.class}, (_, _, _) -> null).getClass());
+                known.getField("logger").set(null, org.apache.log4j.Logger.getRootLogger());
                 PatchLib.disablePatch(loader.loadClass(HANDLER));
                 assert value(loader.loadClass(KNOWN)) == 40;
                 reject(store, inst);
@@ -139,13 +146,16 @@ public final class PatchLibTest {
             assert "true".equals(System.getProperty("PatchLib_AgentAttached"));
             var registry = LoaderRegistry.restore(store, SYSTEM);
             HeapSnapshot.restore(store.readBlob("heap"), registry);
-            PatchLibBridge.restore(registry);
+            restoreWithOptionalDependency(inst, registry);
             checkLog(false);
             PatchLibBridge.verify();
             hooks.finishRestore();
             var known = registry.restoredClass(KNOWN);
             var loader = known.getClassLoader();
             assert loader != SYSTEM;
+            Class<?> proxy = (Class<?>) known.getField("proxy").get(null);
+            assert Proxy.isProxyClass(proxy) && Runnable.class.isAssignableFrom(proxy) && proxy.getClassLoader() == SYSTEM;
+            assert known.getField("logger").get(null) == org.apache.log4j.Logger.getRootLogger();
             assert SystemTarget.value() == 8;
             assert count("hits") == 7 : count("hits"); // Six PatchLib targets and a preloaded system class
             assert count("live") == 1 : count("live"); // Known has a frozen <clinit>
@@ -173,6 +183,7 @@ public final class PatchLibTest {
             assert PatchedClassRegistry.getPatches(LATE, "value").size() == 1;
             PatchLib.togglePatch(handler);
             assert value(known) == 40 && value(loader.loadClass(LATE)) == 50;
+            unrecordedFailure(store);
             if (mode.equals("collision")) {
                 try (var other = new URLClassLoader(new URL[]{mod.resolve("fixture.jar").toUri().toURL()}, SYSTEM)) {
                     other.loadClass(KNOWN);
@@ -183,6 +194,56 @@ public final class PatchLibTest {
             }
         }
         System.out.println("PASS PatchLib " + mode + " on " + Runtime.version());
+    }
+
+    private static void unrecordedFailure(ProfileStore store) throws Exception {
+        var bridge = field(PatchLibBridge.class, null, "active");
+        var transform = PatchLibBridge.class.getDeclaredMethod("transform", ClassFileTransformer.class,
+                Module.class, ClassLoader.class, String.class, Class.class, ProtectionDomain.class, byte[].class);
+        transform.setAccessible(true);
+        var broken = new ClassFileTransformer() {
+            @Override public byte[] transform(ClassLoader loader, String name, Class<?> type,
+                                              ProtectionDomain domain, byte[] input) {
+                throw new NoClassDefFoundError("missing/Dependency");
+            }
+        };
+        assert transform.invoke(bridge, broken, null, SYSTEM, "fixture/Unknown", null, null, new byte[0]) == null;
+        PatchLibBridge.verify();
+        assert store.published();
+    }
+
+    private static void restoreWithOptionalDependency(Instrumentation inst, LoaderRegistry registry) throws Exception {
+        var writer = new ClassWriter(0);
+        writer.visit(Opcodes.V27, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "fixture/Optional", null,
+                "java/lang/Object", null);
+        writer.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "unused", "(Lmissing/Dependency;)V",
+                null, null).visitEnd();
+        Path dir = Files.createTempDirectory(game, "optional");
+        Files.write(Files.createDirectory(dir.resolve("fixture")).resolve("Optional.class"), writer.toByteArray());
+        try (var loader = new URLClassLoader(new URL[]{dir.toUri().toURL()}, SYSTEM)) {
+            Class<?> optional = loader.loadClass("fixture.Optional");
+            try {
+                optional.getDeclaredMethods();
+                throw new AssertionError("Expected missing optional dependency");
+            } catch (NoClassDefFoundError expected) {
+                assert expected.getMessage().contains("missing/Dependency");
+            }
+            var calls = new AtomicInteger();
+            var observer = new ClassFileTransformer() {
+                @Override public byte[] transform(ClassLoader source, String name, Class<?> type,
+                                                  ProtectionDomain domain, byte[] input) {
+                    if (type == optional) calls.incrementAndGet();
+                    return null;
+                }
+            };
+            inst.addTransformer(observer, true);
+            try {
+                PatchLibBridge.restore(registry);
+                assert calls.get() == 0 : "Unrelated candidate sent to JVMTI";
+            } finally {
+                inst.removeTransformer(observer);
+            }
+        }
     }
 
     private static void checkLog(boolean capture) {
@@ -205,7 +266,7 @@ public final class PatchLibTest {
             Path enabled = game.resolve("mods/enabled_mods.json");
             Files.writeString(enabled, "{\"enabledMods\":[]}");
             child(agent, "disabled", "CAPTURE preflightMs");
-            child(agent, "orphan", "Unexpected PatchLib runtime");
+            child(agent, "orphan", "CAPTURE preflightMs");
             Files.writeString(enabled, "{\"enabledMods\":[\"patchlib\"]}");
             child(agent, "capture", "PASS PatchLib capture");
             for (int i = 0; i < Integer.getInteger("afap.test.restores", 2); i++)
