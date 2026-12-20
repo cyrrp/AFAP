@@ -16,6 +16,9 @@ import static org.objectweb.asm.Opcodes.*;
 final class BytecodeHooks implements ClassFileTransformer {
     private static final String AGENT = "io/github/cyrrp/afap/";
     private static final String LOADER = "com/fs/starfarer/loading/ResourceLoaderState";
+    private static final String TITLE = "com/fs/starfarer/title/TitleScreenState";
+    private static final String CODEX = "com/fs/starfarer/api/impl/codex/CodexDataV2";
+    private static final String CAMPAIGN = "com/fs/starfarer/campaign/CampaignEngine";
     private static final String DISPLAY = "com/genir/renderer/bridge/commands/Display";
     private static final String SOUND = "com/genir/renderer/overrides/loading/SoundLoader";
     private static final String AL = "org/lwjgl/openal/AL10";
@@ -59,8 +62,9 @@ final class BytecodeHooks implements ClassFileTransformer {
                 default -> false;
             };
             boolean display = !capture && name.equals(DISPLAY);
+            boolean title = capture && name.equals(TITLE);
             boolean soundCandidate = name.startsWith("sound/");
-            if (!display && !freeze && !gpu && !soundCandidate && !name.equals(LOADER)
+            if (!display && !title && !freeze && !gpu && !soundCandidate && !name.equals(LOADER)
                     && !name.equals(capture ? SOUND : AL)) return null;
 
             var node = new ClassNode();
@@ -71,6 +75,7 @@ final class BytecodeHooks implements ClassFileTransformer {
                 node.methods.removeIf(m -> m.name.equals("<clinit>"));
                 for (FieldNode field : node.fields) field.value = constant(field.desc, field.value);
             }
+            if (title) hookCodex(node);
             for (MethodNode method : node.methods) {
                 if (name.equals(LOADER) && method.name.equals("init") && method.desc.equals("(Ljava/util/Map;)V"))
                     gate(method);
@@ -269,11 +274,6 @@ final class BytecodeHooks implements ClassFileTransformer {
     private void gate(MethodNode method) {
         if (capture) {
             method.instructions.insert(call("AfapAgent", "begin", "()V"));
-            atReturn(method, () -> {
-                var code = new InsnList();
-                code.add(call("AfapAgent", "capture", "()V"));
-                return code;
-            });
         } else {
             method.instructions.clear();
             method.tryCatchBlocks.clear();
@@ -283,6 +283,23 @@ final class BytecodeHooks implements ClassFileTransformer {
             method.instructions.add(call("AfapAgent", "restore", "()V"));
             method.instructions.add(new InsnNode(RETURN));
         }
+    }
+
+    // RC8 and RC10 share the return with the already-initialized branch. Only
+    // capture on the fall-through path, before that branch's target label.
+    private static void hookCodex(ClassNode node) {
+        var method = node.methods.stream().filter(m -> m.name.equals("init") && m.desc.equals("(Ljava/util/Map;)V"))
+                .findFirst().orElseThrow();
+        var code = Arrays.stream(method.instructions.toArray()).filter(i -> i.getOpcode() >= 0).toList();
+        int end = code.size() - 1;
+        if (end < 4 || code.get(end).getOpcode() != RETURN
+                || !(code.get(end - 1) instanceof FieldInsnNode flag) || flag.getOpcode() != PUTSTATIC
+                || !flag.owner.equals(TITLE) || !flag.name.equals("initedCodex") || !flag.desc.equals("Z")
+                || code.get(end - 2).getOpcode() != ICONST_1
+                || !methodInsn(code.get(end - 3), CAMPAIGN, "resetInstance", "()V")
+                || !methodInsn(code.get(end - 4), CODEX, "init", "()V"))
+            throw new IllegalStateException("Unrecognized TitleScreenState.init Codex checkpoint");
+        method.instructions.insert(flag, call("AfapAgent", "capture", "()V"));
     }
 
     // Locate the obfuscated sound manager's HashMap<String, Integer> buffer table structurally (works on RC8 and RC10).

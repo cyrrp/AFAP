@@ -414,6 +414,7 @@ public final class HeapSnapshot {
         final Map<Class<?>, Slot[]> layouts = new IdentityHashMap<>();
         final List<Integer> references = Collections.synchronizedList(new ArrayList<>());
         final List<Runnable> completions = Collections.synchronizedList(new ArrayList<>());
+        final List<HashMap<?, ?>> inheritedMaps = Collections.synchronizedList(new ArrayList<>());
         final Thread main = Thread.currentThread();
         Object[] graph;
         int[] offsets;
@@ -490,6 +491,7 @@ public final class HeapSnapshot {
             parallel(chunks, false);
             completions.forEach(Runnable::run);
             readMaps(in);
+            for (var map : inheritedMaps) rehash(map);
 
             // Commit only after every loader field and root value has passed validation.
             var loaderTargets = new ClassLoader[customLoaderCount];
@@ -551,7 +553,13 @@ public final class HeapSnapshot {
             if (tag >= 0) {
                 Class<?> type = registry.resolveClass(tag);
                 if (!layouts.containsKey(type)) throw new IOException("Unknown layout " + type);
-                return U.allocateInstance(type);
+                Object value = U.allocateInstance(type);
+                // Double-brace initializers in mod hull effects create subclasses
+                // with captured fields. Their raw tables still hash enum keys by
+                // identity in the old VM. Avoid invoking custom map overrides.
+                if (value instanceof HashMap<?, ?> map && type.getSuperclass() == HashMap.class
+                        && type.getDeclaredMethods().length == 0) inheritedMaps.add(map);
+                return value;
             }
             return switch (tag) {
                 case ARRAY -> {
@@ -572,6 +580,13 @@ public final class HeapSnapshot {
                 case WEAK -> new WeakHashMap<>();
                 default -> SemanticCodecs.read(tag, in, registry, graph, completions, main);
             };
+        }
+
+        private static <K, V> void rehash(HashMap<K, V> map) {
+            if (map.isEmpty()) return;
+            var entries = new LinkedHashMap<>(map);
+            map.clear();
+            map.putAll(entries);
         }
 
         private void fill(DataInputStream in, Object target) throws IOException {

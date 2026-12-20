@@ -474,6 +474,10 @@ public final class AfapCoreTest {
         Object key = new Object();
         Object marker = Sentinel.INSTANCE;
         HashMap<Object, Object> hash = new HashMap<>();
+        HashMap<Object, Object> bonuses = new HashMap<>() {{
+            put(key, nodes);
+            put(AUDIO, key);
+        }};
         IdentityHashMap<Object, Object> identities = new IdentityHashMap<>();
         ConcurrentHashMap<Object, Object> concurrent = new ConcurrentHashMap<>();
         WeakHashMap<Object, Object> weak = new WeakHashMap<>();
@@ -583,6 +587,8 @@ public final class AfapCoreTest {
                 assert node.letter == '\ufffe' && node.small == -4 && node.offset == -1024;
             }
             assert state.hash.get(state.key) == state.nodes && state.identities.get(state.key) == state.hash;
+            assert state.bonuses.getClass() == original.bonuses.getClass();
+            assert state.bonuses.get(state.key) == state.nodes && state.bonuses.get(AUDIO) == state.key;
             assert state.identities.get(null) == state.key && state.hash.get(original.key) == null;
             assert state.concurrent.get(state.key) == state.nodes && state.concurrent.get(original.key) == null;
             assert state.concurrent.get(State.class) == state.key;
