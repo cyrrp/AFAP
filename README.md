@@ -54,10 +54,6 @@ Edit `mods\AFAP\afap.properties` while the game is closed:
 | `forceRebuild` | `false` | Force a fresh cache capture on launch. |
 | `verboseLog` | `false` | Print extra startup timing details in the console/log. |
 
-The overlay follows the game's client area and hides when the game loses focus. Moving the mouse shifts the star field, which gently recenters when the pointer leaves the client area. The timer starts at RESTORE. The counters show buffer records, registered textures, loaded classes and allocated heap objects. The percentage estimates overall progress using stage weights, including both heap passes. MENU shows the completed restore time while waiting for the first title render.
-
-The overlay uses Win32 GDI on a separate thread and logs its frame timings to `afap.log`. During RESTORE, the game's window thread (FR-Render) services Win32 messages so the window remains responsive to clicks and dragging. The overlay never submits graphics commands to FR. Changing this setting does not invalidate the cache.
-
 ## Reset and uninstall
 
 - **Reset cache:** close Starsector and delete `mods\AFAP\cache`.
