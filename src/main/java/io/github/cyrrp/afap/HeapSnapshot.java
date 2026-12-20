@@ -104,7 +104,7 @@ public final class HeapSnapshot {
         var registry = new LoaderRegistry(ClassLoader.getSystemClassLoader());
         PatchLibBridge.registerLoaders(registry);
         var writer = new Writer(registry, frozen);
-        store.writeBlob("heap", writer.encode(roots.toArray(Field[]::new)));
+        store.writeBlob("heap", out -> writer.encode(out, roots.toArray(Field[]::new)));
         PatchLibBridge.capture(store, registry, writer.ids);
         registry.capture(store);
         var names = frozen.stream().map(c -> c.getName().replace('.', '/')).sorted().toList();
@@ -125,7 +125,7 @@ public final class HeapSnapshot {
     public static void capture(ProfileStore store, LoaderRegistry registry, Field... roots)
             throws IOException, ReflectiveOperationException {
         var writer = new Writer(registry, Set.of());
-        store.writeBlob("heap", writer.encode(roots));
+        store.writeBlob("heap", out -> writer.encode(out, roots));
         registry.capture(store);
     }
 
@@ -294,7 +294,7 @@ public final class HeapSnapshot {
             return next;
         }
 
-        byte[] encode(Field[] roots) throws IOException, ReflectiveOperationException {
+        void encode(DataOutputStream bytes, Field[] roots) throws IOException, ReflectiveOperationException {
             var footer = new ByteArrayOutputStream();
             var meta = new DataOutputStream(footer);
             meta.writeInt(MAGIC);
@@ -307,18 +307,18 @@ public final class HeapSnapshot {
                 slot.write(rootValues, slot.base, this);
             }
 
-            var bytes = new ByteArrayOutputStream();
-            var allocations = new DataOutputStream(bytes);
+            // DataOutputStream counts uncompressed bytes, including each chunk's field stream.
+            var body = new ByteArrayOutputStream();
+            var fields = new DataOutputStream(body);
             var offsets = new ArrayList<Integer>();
             drainLoaders();
             for (int first = 1; first < graph.size(); first += CHUNK) {
                 offsets.add(bytes.size());
-                var body = new ByteArrayOutputStream();
-                var fields = new DataOutputStream(body);
+                body.reset();
                 for (int i = first; i < first + CHUNK; i++) {
                     if (i == graph.size()) drainLoaders();
                     if (i == graph.size()) break;
-                    writeObject(i, graph.get(i), allocations, fields);
+                    writeObject(i, graph.get(i), bytes, fields);
                 }
                 drainLoaders();
                 offsets.add(bytes.size());
@@ -343,13 +343,12 @@ public final class HeapSnapshot {
             for (int offset : offsets) meta.writeInt(offset);
             for (int i : weak) writeEntries(i, (Map<?, ?>) graph.get(i), true);
             maps.writeInt(0);
-            mapBytes.writeTo(footer);
-            loaderBytes.writeTo(footer);
-            values.writeTo(footer);
             int start = bytes.size();
             footer.writeTo(bytes);
-            allocations.writeInt(start);
-            return bytes.toByteArray();
+            mapBytes.writeTo(bytes);
+            loaderBytes.writeTo(bytes);
+            values.writeTo(bytes);
+            bytes.writeInt(start);
         }
 
         private void writeObject(int index, Object value, DataOutputStream out, DataOutputStream fields)

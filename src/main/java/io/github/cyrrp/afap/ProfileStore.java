@@ -2,6 +2,7 @@ package io.github.cyrrp.afap;
 
 import java.io.*;
 import jdk.internal.misc.VM;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.URL;
@@ -32,11 +33,11 @@ public final class ProfileStore implements AutoCloseable {
     private final Path profile, media, decode, cache;
     private final int level;
     private final Map<MediaRef, Slice> index = new HashMap<>();
-    private final Map<String, byte[]> blobs = new LinkedHashMap<>();
     private final Map<MediaRef, byte[]> pending = new LinkedHashMap<>();
     private final Map<MediaRef, Slice> decoded = new HashMap<>();
     private final Map<MediaRef, byte[]> additions = new HashMap<>();
     private Path stage;
+    private final Set<String> incomplete = new HashSet<>();
 
     public ProfileStore(AfapConfig config, String fingerprint) throws IOException {
         cache = config.cacheDir();
@@ -108,43 +109,132 @@ public final class ProfileStore implements AutoCloseable {
         return Files.isRegularFile(profile.resolve("ready"));
     }
 
-    // Snapshot producers transfer ownership of fresh arrays. No native state escapes to the writer.
-    public void writeBlob(String name, byte[] data) {
-        blobs.put(segment(name), data);
+    private Path staged(String name) throws IOException {
+        segment(name);
+        if (stage == null) stage = Files.createTempDirectory(profile.getParent(), ".stage-");
+        incomplete.add(name);
+        return stage.resolve(name + ".zst");
+    }
+
+    public void writeBlob(String name, byte[] data) throws IOException {
+        long start = System.nanoTime();
+        try (var file = Files.newOutputStream(staged(name))) {
+            pack(file, data, level);
+        }
+        incomplete.remove(name);
+        AfapAgent.log("wrote " + name + " bytes=" + data.length + " writeMs=" + (System.nanoTime() - start) / 1e6);
+    }
+
+    @FunctionalInterface
+    interface BlobWriter {
+        void write(DataOutputStream out) throws IOException, ReflectiveOperationException;
+    }
+
+    void writeBlob(String name, BlobWriter encoder) throws IOException, ReflectiveOperationException {
+        long start = System.nanoTime();
+        int size;
+        try (var file = Files.newOutputStream(staged(name));
+             var zstd = Zstd.OUTPUT.newInstance(file, level, false, true)) {
+            // Overlap default-level compression with traversal. One native worker bounds the queue.
+            if (level == 1) Zstd.WORKERS.invoke(zstd, 1);
+            var out = new DataOutputStream(new BufferedOutputStream(zstd, 256 * 1024));
+            encoder.write(out);
+            out.flush();
+            size = out.size();
+            // DataOutputStream saturates here. v8 offsets and the restore array require signed ints.
+            if (size == Integer.MAX_VALUE) throw new IOException("Snapshot too large: " + name);
+        }
+        Files.writeString(stage.resolve(name + ".size"), Integer.toString(size));
+        incomplete.remove(name);
+        AfapAgent.log("streamed " + name + " bytes=" + size + " encodeWriteMs=" + (System.nanoTime() - start) / 1e6);
     }
 
     public byte[] readBlob(String name) throws IOException {
         if (!published()) throw new FileNotFoundException(profile.toString());
-        return unpack(Files.readAllBytes(profile.resolve(segment(name) + ".zst")));
+        long start = System.nanoTime();
+        try (var file = new FileInputStream(profile.resolve(segment(name) + ".zst").toFile())) {
+            // Inspect only the maximum Zstd header. A streaming frame needs no compressed array.
+            byte[] header = file.readNBytes(18);
+            // zstd-jni 1.5.7-4 throws for UNKNOWN (-1). No FCS bits and no single-segment
+            // flag in the frame descriptor means the content length is absent.
+            long size = header.length >= 6 && (header[4] & 0xe0) == 0 ? -1 : (long) Zstd.call(Zstd.SIZE, header);
+            file.getChannel().position(0);
+            byte[] data = size >= 0 ? decompress(file.readAllBytes(), size)
+                    : readStream(file, profile.resolve(name + ".size"));
+            if (name.equals("heap")) AfapAgent.log("read heap bytes=" + data.length
+                    + " stream=" + (size < 0) + " readMs=" + (System.nanoTime() - start) / 1e6);
+            return data;
+        }
     }
 
-    public void publish() throws IOException {
-        if (blobs.isEmpty()) throw new IllegalStateException("No staged profile");
-        stage = Files.createTempDirectory(profile.getParent(), ".stage-");
-        for (var entry : blobs.entrySet())
-            Files.write(stage.resolve(entry.getKey() + ".zst"), pack(entry.getValue()));
-        blobs.clear();
+    private static byte[] readStream(InputStream file, Path length) throws IOException {
+        try (var in = Zstd.input(file)) {
+            if (Files.notExists(length)) return in.readAllBytes();
+            int size;
+            try {
+                size = Integer.parseInt(Files.readString(length).strip());
+            } catch (NumberFormatException e) {
+                throw new IOException("Invalid size: " + length, e);
+            }
+            if (size < 0 || size == Integer.MAX_VALUE) throw new IOException("Invalid size: " + length);
+            byte[] data = new byte[size];
+            // Consume the trailer (including checksum) and reject either direction of mismatch.
+            if (in.readNBytes(data, 0, size) != size || in.read() != -1)
+                throw new IOException("Wrong uncompressed size: " + length);
+            return data;
+        }
+    }
+
+    synchronized void flushMedia() throws IOException {
+        long start = System.nanoTime();
+        int mediaCount = pending.size(), decodeCount = additions.size();
         if (!pending.isEmpty()) append(pending, index, media, level);
+        long split = System.nanoTime();
         if (!additions.isEmpty()) {
             try {
                 Files.createDirectories(decode);
                 append(additions, decoded, decode, 1);
             } catch (IOException e) {
                 AfapAgent.log("decode cache write skipped " + e);
+            } finally {
+                additions.clear();
             }
         }
+        AfapAgent.log("media=" + mediaCount + " flushMediaMs=" + (split - start) / 1e6
+                + " decode=" + decodeCount + " flushDecodeMs=" + (System.nanoTime() - split) / 1e6);
+    }
+
+    public void publish() throws IOException {
+        if (stage == null) throw new IllegalStateException("No staged profile");
+        if (!incomplete.isEmpty()) throw new IOException("Incomplete blobs in stage: " + incomplete);
+        if (!pending.isEmpty() || !additions.isEmpty()) flushMedia();
         Files.createFile(stage.resolve("ready"));
-        if (Files.exists(profile)) quarantine(profile.getFileName().toString(), "Rebuilt");
-        Files.move(stage, profile, ATOMIC_MOVE);
+        Path previous = moveToQuarantine(profile);
+        try {
+            Files.move(stage, profile, ATOMIC_MOVE);
+        } catch (IOException failure) {
+            if (previous != null) {
+                try { Files.move(previous, profile, ATOMIC_MOVE); }
+                catch (IOException rollback) { failure.addSuppressed(rollback); }
+            }
+            throw failure;
+        }
         stage = null;
+        if (previous != null) {
+            try { Files.writeString(previous.resolve("reason.txt"), "Rebuilt"); }
+            catch (IOException e) { AfapAgent.log("quarantine note skipped " + e); }
+        }
     }
 
     public void quarantine(String fingerprint, String reason) throws IOException {
-        Path source = profile.resolveSibling(segment(fingerprint));
-        if (!Files.exists(source)) return;
-        Path dest = Files.createDirectories(cache.resolve("quarantine")).resolve(fingerprint + "-" + UUID.randomUUID());
-        Files.move(source, dest, ATOMIC_MOVE);
-        Files.writeString(dest.resolve("reason.txt"), reason);
+        Path dest = moveToQuarantine(profile.resolveSibling(segment(fingerprint)));
+        if (dest != null) Files.writeString(dest.resolve("reason.txt"), reason);
+    }
+
+    private Path moveToQuarantine(Path source) throws IOException {
+        if (!Files.exists(source)) return null;
+        Path dir = Files.createDirectories(cache.resolve("quarantine"));
+        return Files.move(source, dir.resolve(source.getFileName() + "-" + UUID.randomUUID()), ATOMIC_MOVE);
     }
 
     private static String packFile(Kind kind) {
@@ -186,11 +276,12 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     byte[] decoded(MediaRef key) throws IOException {
+        Slice slice;
         synchronized (this) {
             byte[] recent = additions.get(key);
             if (recent != null) return recent;
+            slice = decoded.get(key);
         }
-        Slice slice = decoded.get(key);
         if (slice == null) return null;
         return read(decode.resolve(packFile(key.kind)), slice);
     }
@@ -220,10 +311,9 @@ public final class ProfileStore implements AutoCloseable {
                 for (var it = entries.entrySet().iterator(); it.hasNext();) {
                     var entry = it.next();
                     if (entry.getKey().kind != kind) continue;
-                    byte[] frame = pack(entry.getValue(), compression);
-                    file.write(frame);
-                    target.put(entry.getKey(), new Slice(offset, frame.length));
-                    offset += frame.length;
+                    int length = pack(file, entry.getValue(), compression);
+                    target.put(entry.getKey(), new Slice(offset, length));
+                    offset += length;
                     it.remove();
                 }
             }
@@ -232,27 +322,37 @@ public final class ProfileStore implements AutoCloseable {
         target.forEach((key, slice) -> out.put((byte) key.kind.ordinal()).put(HexFormat.of().parseHex(key.hash))
                 .putLong(slice.offset).putInt(slice.length));
         Path temp = Files.createTempFile(dir, "index-", ".tmp");
-        Files.write(temp, pack(out.array(), compression));
-        Files.move(temp, dir.resolve("index.zst"), ATOMIC_MOVE, REPLACE_EXISTING);
+        try {
+            try (var file = Files.newOutputStream(temp)) {
+                pack(file, out.array(), compression);
+            }
+            Files.move(temp, dir.resolve("index.zst"), ATOMIC_MOVE, REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
     @Override public synchronized void close() throws IOException {
-        if (writer != null) {
-            writer.close();
-            writer = null;
-        }
-        if (stage != null) {
-            try (var files = Files.list(stage)) {
-                for (Path file : files.toList()) Files.delete(file);
+        pending.clear();
+        additions.clear();
+        var lock = writer;
+        writer = null;
+        try (lock) {
+            if (stage != null) {
+                try (var files = Files.newDirectoryStream(stage)) {
+                    for (Path file : files) Files.delete(file);
+                }
+                Files.delete(stage);
+                stage = null;
             }
-            Files.delete(stage);
-            stage = null;
         }
     }
 
     // Only this loader can see the shaded JNI classes and their matching Windows DLL.
     private static final class Zstd {
-        static final Method COMPRESS, DECOMPRESS, BOUND, SIZE;
+        static final Method COMPRESS, DECOMPRESS, BOUND, SIZE, WORKERS;
+        static final Constructor<? extends InputStream> INPUT;
+        static final Constructor<? extends OutputStream> OUTPUT;
         static {
             try {
                 URL agent = ProfileStore.class.getProtectionDomain().getCodeSource().getLocation();
@@ -264,6 +364,11 @@ public final class ProfileStore implements AutoCloseable {
                 SIZE = zstd.getMethod("getFrameContentSize", byte[].class);
                 COMPRESS = zstd.getMethod("compress", byte[].class, byte[].class, int.class, boolean.class);
                 DECOMPRESS = zstd.getMethod("decompress", byte[].class, int.class);
+                INPUT = isolated.loadClass("com.github.luben.zstd.ZstdInputStream")
+                        .asSubclass(InputStream.class).getConstructor(InputStream.class);
+                OUTPUT = isolated.loadClass("com.github.luben.zstd.ZstdOutputStream")
+                        .asSubclass(OutputStream.class).getConstructor(OutputStream.class, int.class, boolean.class, boolean.class);
+                WORKERS = OUTPUT.getDeclaringClass().getMethod("setWorkers", int.class);
             } catch (ReflectiveOperationException | IOException e) {
                 throw new ExceptionInInitializerError(e);
             }
@@ -297,6 +402,11 @@ public final class ProfileStore implements AutoCloseable {
             nativeApi.getMethod("assumeLoaded").invoke(null);
         }
 
+        static InputStream input(InputStream file) throws IOException {
+            try { return INPUT.newInstance(file); }
+            catch (ReflectiveOperationException e) { throw new IOException("Zstd input", e); }
+        }
+
         static Object call(Method method, Object... args) throws IOException {
             try {
                 return method.invoke(null, args);
@@ -306,19 +416,21 @@ public final class ProfileStore implements AutoCloseable {
         }
     }
 
-    private byte[] pack(byte[] data) throws IOException { return pack(data, level); }
-
-    private static byte[] pack(byte[] data, int level) throws IOException {
+    private static int pack(OutputStream out, byte[] data, int level) throws IOException {
         int capacity = Math.toIntExact((long) Zstd.call(Zstd.BOUND, (long) data.length));
         byte[] frame = new byte[capacity];
         // Standard Zstd frame with embedded content length and checksum.
         long size = (long) Zstd.call(Zstd.COMPRESS, frame, data, level, true);
         if (size <= 0 || size > capacity) throw new IOException("Zstd compression failed");
-        return Arrays.copyOf(frame, (int) size);
+        out.write(frame, 0, (int) size);
+        return (int) size;
     }
 
     private static byte[] unpack(byte[] encoded) throws IOException {
-        long size = (long) Zstd.call(Zstd.SIZE, encoded);
+        return decompress(encoded, (long) Zstd.call(Zstd.SIZE, encoded));
+    }
+
+    private static byte[] decompress(byte[] encoded, long size) throws IOException {
         if (size < 0 || size > Integer.MAX_VALUE) throw new IOException("Invalid frame size");
         return (byte[]) Zstd.call(Zstd.DECOMPRESS, encoded, (int) size);
     }

@@ -129,6 +129,7 @@ public final class AfapAgent {
             hooks.removeTemporary(instrumentation);
             GpuSnapshot.capture();
             AudioSnapshot.capture();
+            store.flushMedia();
             HeapSnapshot.capture(store, instrumentation, before);
             store.writeBlob("luna", LunaTracker.snapshot(saves, reads));
             log("captured captureMs=" + (System.nanoTime() - start) / 1e6);

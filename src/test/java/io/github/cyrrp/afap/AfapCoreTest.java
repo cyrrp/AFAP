@@ -26,6 +26,7 @@ public final class AfapCoreTest {
     private static State state;
     private static int version;
     private static String label;
+    private static byte[][] payload;
 
     public static void main(String[] args) throws Throwable {
         if (!AfapCoreTest.class.desiredAssertionStatus()) throw new AssertionError("Tests require -ea");
@@ -35,9 +36,22 @@ public final class AfapCoreTest {
         Path dir = Files.createTempDirectory("afap-test-");
         try {
             var config = fixture(dir);
+            if (args.length == 1 && args[0].equals("limited")) {
+                limitedCapture(config);
+                return;
+            }
             malformedJars(config);
             ddsCache(config);
             profiles(config);
+            streamedHeap(config);
+            abortedCapture(config);
+            var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-Xmx64m", "-XX:-UsePerfData", "-ea", "--enable-native-access=ALL-UNNAMED",
+                    "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
+                    "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"),
+                    "-cp", System.getProperty("java.class.path"), AfapCoreTest.class.getName(), "limited")
+                    .inheritIO().start();
+            if (child.waitFor() != 0) throw new AssertionError("Limited heap capture failed");
             luna(config);
             warm(config);
             loaders(config);
@@ -253,6 +267,89 @@ public final class AfapCoreTest {
             assert Arrays.equals(data, reader.readMedia(texture));
         }
         System.out.println("PASS Zstd, shared packs, writer lock, atomic publish and quarantine");
+    }
+
+    private static void limitedCapture(AfapConfig config) throws Exception {
+        // More than one chunk. The live arrays and even one extra full copy cannot fit together.
+        payload = new byte[5120][8192];
+        try (var store = new ProfileStore(config, "limited")) {
+            HeapSnapshot.capture(store, new LoaderRegistry(GAME), root("payload"));
+            store.publish();
+            int size = Integer.parseInt(Files.readString(config.cacheDir().resolve("profiles/limited/heap.size")));
+            assert size > 40 * 1024 * 1024 && size * 2L > Runtime.getRuntime().maxMemory();
+            System.out.println("PASS streamed " + size + " bytes with -Xmx64m");
+        }
+    }
+
+    private static void streamedHeap(AfapConfig config) throws Exception {
+        Path profile = config.cacheDir().resolve("profiles/stream");
+        Path length = profile.resolve("heap.size");
+        Path frame = profile.resolve("heap.zst");
+        byte[] data = new byte[1024 * 1024 + 17];
+        new Random(73).nextBytes(data);
+        try (var store = new ProfileStore(config, "stream")) {
+            store.writeBlob("heap", out -> out.write(data));
+            store.publish();
+            assert Integer.parseInt(Files.readString(length)) == data.length;
+            assert Arrays.equals(data, store.readBlob("heap"));
+            for (String invalid : List.of("-1", "invalid", "" + (data.length - 1), "" + (data.length + 1))) {
+                Files.writeString(length, invalid);
+                try {
+                    store.readBlob("heap");
+                    throw new AssertionError("Wrong length accepted: " + invalid);
+                } catch (IOException expected) { /* must validate the supplied size */ }
+            }
+            Files.delete(length);
+            assert Arrays.equals(data, store.readBlob("heap"));
+            Files.writeString(length, Integer.toString(data.length));
+            byte[] corrupt = Files.readAllBytes(frame);
+            corrupt[corrupt.length - 1] ^= 1;
+            Files.write(frame, corrupt);
+            try {
+                store.readBlob("heap");
+                throw new AssertionError("Corrupt streaming checksum accepted");
+            } catch (IOException expected) { /* consume the trailer even with an exact buffer */ }
+            store.writeBlob("heap", data); // v8 one-shot Zstd.compress
+            store.publish();
+            assert Files.notExists(length) && Arrays.equals(data, store.readBlob("heap"));
+        }
+        System.out.println("PASS streaming heap, exact size, fallback, checksum and v8 frame");
+    }
+
+    private static void abortedCapture(AfapConfig config) throws Exception {
+        Path profiles = config.cacheDir().resolve("profiles");
+        byte[] previous = {42};
+        try (var store = new ProfileStore(config, "abort")) {
+            store.writeBlob("heap", previous);
+            store.publish();
+            store.openDecode();
+            var sample = store.putMedia(AUDIO, previous);
+            assert store.remember(sample, previous);
+            store.flushMedia();
+            previous[0] = 7;
+            assert store.readMedia(sample)[0] == 42 && store.decoded(sample)[0] == 42;
+            store.writeBlob("gpu", new byte[100]);
+            try (var dirs = Files.newDirectoryStream(profiles, ".stage-*")) {
+                assert Files.isRegularFile(dirs.iterator().next().resolve("gpu.zst"));
+            }
+            try {
+                store.writeBlob("heap", out -> {
+                    out.writeInt(7);
+                    throw new IOException("cancelled");
+                });
+                throw new AssertionError("Lost writer error");
+            } catch (IOException expected) { assert expected.getMessage().equals("cancelled"); }
+            try {
+                store.publish();
+                throw new AssertionError("Published a partial blob");
+            } catch (IOException expected) { assert expected.getMessage().contains("Incomplete"); }
+        }
+        try (var dirs = Files.newDirectoryStream(profiles, ".stage-*");
+             var reader = new ProfileStore(config, "abort")) {
+            assert !dirs.iterator().hasNext();
+            assert Arrays.equals(new byte[]{42}, reader.readBlob("heap"));
+        }
+        System.out.println("PASS aborted capture removes stage and preserves the published profile");
     }
 
     public static final class Luna {
