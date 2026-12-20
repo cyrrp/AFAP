@@ -24,7 +24,7 @@ import static java.nio.file.StandardOpenOption.*;
 /** One writer per cache. A profile becomes visible only after publish succeeds. */
 public final class ProfileStore implements AutoCloseable {
     // Bump when snapshot layout or restore semantics change. Agent builds are not profile inputs.
-    static final String FORMAT_VERSION = "afap-v5";
+    static final String FORMAT_VERSION = "afap-v6";
     public enum Kind { TEXTURE, AUDIO, SCRIPTS }
     public record MediaRef(Kind kind, String hash) {}
     private record Slice(long offset, int length) {}
@@ -326,6 +326,12 @@ public final class ProfileStore implements AutoCloseable {
     private static final Pattern STRING = Pattern.compile("\"([^\"]+)\"");
 
     static String fingerprint(AfapConfig config, List<String> flags) throws IOException {
+        return profile(config, flags).fingerprint();
+    }
+
+    record Profile(String fingerprint, Path patchLib) {}
+
+    static Profile profile(AfapConfig config, List<String> flags) throws IOException {
         Path core = config.gameDir().resolve("starsector-core");
         Path mods = config.gameDir().resolve("mods");
         Path enabledFile = mods.resolve("enabled_mods.json");
@@ -335,11 +341,16 @@ public final class ProfileStore implements AutoCloseable {
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.isDirectory(miko)) scans.add(scan(miko, 1, cache));
         String enabled = Files.readString(enabledFile);
-        var modsList = enabledMods(config, enabled);
-        for (Path dir : modsList) scans.add(scan(dir, 3, cache));
+        var active = enabledMods(config, enabled);
+        for (Path dir : active.roots()) scans.add(scan(dir, 3, cache));
         var digest = sha256();
         add(digest, FORMAT_VERSION);
         add(digest, Runtime.version().toString());
+        if (active.patchLib() != null) {
+            add(digest, System.getProperty("java.vendor"));
+            add(digest, System.getProperty("java.class.path"));
+            PatchLibBridge.fingerprint(active.patchLib(), digest);
+        }
         add(digest, config.gameDir().toString());
         if (flags == null) flags = List.of(VM.getRuntimeArguments());
         for (String flag : flags) {
@@ -347,13 +358,13 @@ public final class ProfileStore implements AutoCloseable {
             if (ignoredFlag(clean)) continue;
             add(digest, clean);
         }
-        for (Path dir : modsList) add(digest, dir.getFileName().toString());
+        for (Path dir : active.roots()) add(digest, dir.getFileName().toString());
         try {
             for (var scan : scans) digest.update(scan.join());
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
-        return HexFormat.of().formatHex(digest.digest());
+        return new Profile(HexFormat.of().formatHex(digest.digest()), active.patchLib());
     }
 
     private static boolean ignoredFlag(String flag) {
@@ -363,7 +374,9 @@ public final class ProfileStore implements AutoCloseable {
                 || (flag.startsWith("-javaagent:") && flag.contains("AFAPAgent.jar"));
     }
 
-    private static List<Path> enabledMods(AfapConfig config, String enabled) throws IOException {
+    private record EnabledMods(List<Path> roots, Path patchLib) {}
+
+    private static EnabledMods enabledMods(AfapConfig config, String enabled) throws IOException {
         Path mods = config.gameDir().resolve("mods");
         var array = ENABLED.matcher(enabled);
         if (!array.find()) throw new IOException("Missing enabledMods");
@@ -381,14 +394,20 @@ public final class ProfileStore implements AutoCloseable {
             }
         }
         var roots = new ArrayList<Path>();
+        Path patchLib = null;
         for (String id : wanted) {
+            if (id.equals("patchlib")) {
+                if (!found.containsKey(id)) throw new IOException("PatchLib enabled but mod directory missing");
+                if (found.get(id).size() != 1) throw new IOException("Ambiguous PatchLib installation " + found.get(id));
+                patchLib = found.get(id).getFirst();
+            }
             if (!found.containsKey(id)) {
                 AfapAgent.log("skipping missing enabled mod " + id);
                 continue;
             }
             for (Path dir : found.get(id)) if (!dir.equals(config.modDir())) roots.add(dir);
         }
-        return roots;
+        return new EnabledMods(roots, patchLib);
     }
 
     // Capture only. Hash entire jars (including scripts, headers and manifests) in resolution order.
@@ -403,7 +422,7 @@ public final class ProfileStore implements AutoCloseable {
         roots.add(config.gameDir().resolve("starsector-core"));
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.exists(miko)) roots.add(miko);
-        roots.addAll(enabledMods(config, enabled));
+        roots.addAll(enabledMods(config, enabled).roots());
         byte[] buffer = new byte[65536];
         for (Path root : roots) {
             try (var paths = Files.walk(root)) {

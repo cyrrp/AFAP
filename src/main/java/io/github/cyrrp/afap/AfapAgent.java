@@ -76,7 +76,8 @@ public final class AfapAgent {
             }
             instrumentation = inst;
             LoaderRegistry.enableAccess(inst);
-            fingerprint = ProfileStore.fingerprint(config);
+            var profile = ProfileStore.profile(config, null);
+            fingerprint = profile.fingerprint();
             store = new ProfileStore(config, fingerprint);
             mode = select(config, store.published());
             saves = ProfileStore.savesDir(config);
@@ -85,6 +86,7 @@ public final class AfapAgent {
                 if (changes.isEmpty()) mode = Mode.CAPTURE;
                 else reload = changes.get();
             }
+            PatchLibBridge.prepare(profile, inst, store, mode);
             long elapsed = System.nanoTime() - start;
             log(mode + " preflightMs=" + elapsed / 1e6 + " profile=" + fingerprint);
             boolean capture = mode == Mode.CAPTURE;
@@ -173,6 +175,7 @@ public final class AfapAgent {
             GpuSnapshot.restore(store, image.gpu);
             var registry = classes.get();
             HeapSnapshot.restore(image.heap, registry);
+            PatchLibBridge.restore(registry);
             try { LunaTracker.reload(registry, reload); }
             catch (Throwable failure) { log("LunaSettings hot-reload warning " + failure); }
             reload = Set.of();
@@ -183,6 +186,7 @@ public final class AfapAgent {
             javax.imageio.ImageIO.setUseCache(false);
             hooks.finishRestore();
             LoaderRegistry.stopRecording();
+            PatchLibBridge.verify();
             started = true;
             log("restored restoreMs=" + (System.nanoTime() - start) / 1e6);
         } catch (Throwable failure) {
@@ -206,6 +210,7 @@ public final class AfapAgent {
     private static synchronized void disable() {
         boolean capture = mode == Mode.CAPTURE;
         mode = Mode.PASS_THROUGH;
+        PatchLibBridge.stop();
         if (hooks != null) {
             if (capture) hooks.removeTemporary(instrumentation);
             instrumentation.removeTransformer(hooks);
