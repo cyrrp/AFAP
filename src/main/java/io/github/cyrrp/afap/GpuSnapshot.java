@@ -96,7 +96,7 @@ public final class GpuSnapshot {
             int read = glGetInteger(GL_READ_FRAMEBUFFER_BINDING), draw = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
             int rbo = glGetInteger(GL_RENDERBUFFER_BINDING);
             try {
-                check("entry");
+                drainErrors();
                 operation.call();
             } finally {
                 glBindTexture(GL_TEXTURE_1D, one);
@@ -155,6 +155,12 @@ public final class GpuSnapshot {
         AfapAgent.log("GPU textures=" + textures.size() + " pending=" + pending.size() + " VBO=" + buffers.size()
                 + " VAO=" + arrays.size() + " TBO=" + Collections.frequency(textures.values(), GL_TEXTURE_BUFFER)
                 + " RBO=" + renders.size() + " FBO=" + frames.size());
+    }
+
+    private static void drainErrors() throws IOException {
+        int error = GL_NO_ERROR;
+        for (int n = 0; n < 32 && (error = glGetError()) != GL_NO_ERROR; n++) {}
+        if (error != GL_NO_ERROR) throw new IOException("Stuck GL error 0x" + Integer.toHexString(error));
     }
 
     private static void check(String step) throws IOException {
@@ -362,7 +368,7 @@ public final class GpuSnapshot {
         if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D || id == 0 || pending.isEmpty()) return;
         Texture texture = pending.get(id);
         if (texture == null) return;
-        while (glGetError() != GL_NO_ERROR) {}
+        try { drainErrors(); } catch (IOException e) { AfapAgent.failed(e); return; }
         pixelStore(false);
         try {
             for (int i = 0; i < PARAMS.length; i++) glTexParameteri(target, PARAMS[i], texture.params[i]);

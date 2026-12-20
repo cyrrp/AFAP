@@ -173,11 +173,13 @@ public final class AfapAgent {
             GpuSnapshot.restore(store, image.gpu);
             var registry = classes.get();
             HeapSnapshot.restore(image.heap, registry);
-            LunaTracker.reload(registry, reload);
+            try { LunaTracker.reload(registry, reload); }
+            catch (Throwable failure) { log("LunaSettings hot-reload warning " + failure); }
             reload = Set.of();
             classes = null;
             image = null;
-            applyPreferences();
+            try { applyPreferences(); }
+            catch (Throwable failure) { log("applyPreferences warning " + failure); }
             javax.imageio.ImageIO.setUseCache(false);
             hooks.finishRestore();
             LoaderRegistry.stopRecording();
@@ -189,7 +191,9 @@ public final class AfapAgent {
     }
 
     private static void applyPreferences() throws ReflectiveOperationException {
-        Class<?> prefs = Class.forName("com.fs.starfarer.launcher.C");
+        Class<?> prefs = Arrays.stream(instrumentation.getAllLoadedClasses())
+                .filter(HeapSnapshot::isLauncherPrefs)
+                .findFirst().orElseThrow(() -> new ClassNotFoundException("Launcher preferences"));
         var getter = Arrays.stream(prefs.getMethods()).filter(m -> m.getReturnType() == prefs
                 && m.getParameterCount() == 0 && Modifier.isStatic(m.getModifiers())).findFirst().orElseThrow();
         prefs.getMethod("class_super").invoke(getter.invoke(null));

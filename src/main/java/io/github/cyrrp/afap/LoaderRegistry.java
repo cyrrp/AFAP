@@ -25,13 +25,16 @@ import static java.lang.invoke.MethodHandles.Lookup.ClassOption.*;
 /** IDs are local to one snapshot. Register classes while walking the graph, then save the table. */
 public final class LoaderRegistry {
     private static final String JANINO = "com.genir.renderer.overrides.loading.MultiThreadedJaninoClassLoader";
-    private static final String SCRIPTS = "com.fs.starfarer.loading.scripts.ScriptClassLoader";
-    private static final int MAGIC = 0x41464c02;
+    private static final String AI_CORE = "com.genir.aitweaks.launcher.loading.CoreLoader";
+    private static final int MAGIC = 0x41464c04;
+    private static final byte KIND_URL = 1, KIND_JANINO = 2, KIND_LOADER = 3;
     private static final Map<ClassLoader, Map<String, byte[]>> definitions = new WeakHashMap<>();
     private static volatile boolean recording;
 
     private final List<ClassLoader> loaders = new ArrayList<>();
     private final Set<ClassLoader> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<ClassLoader, List<Map<Object, Object>>> tempMaps = new IdentityHashMap<>();
+    private final List<Map<Object, Object>> coreCaches = new ArrayList<>();
     private final List<Class<?>> types = new ArrayList<>();
     private final Map<Class<?>, Integer> ids = new IdentityHashMap<>();
     private final Map<URL, ProtectionDomain> domains = new HashMap<>();
@@ -130,7 +133,7 @@ public final class LoaderRegistry {
         try {
             loaderId(loader.getParent());
             loaderId(loader.getClass().getClassLoader());
-            if (loader instanceof URLClassLoader && loader.getClass() != URLClassLoader.class) {
+            if (loader.getClass() != URLClassLoader.class && !loader.getClass().getName().equals(JANINO)) {
                 Unsafe u = Unsafe.getUnsafe();
                 for (Field field : loaderFields(loader.getClass())) {
                     var child = (ClassLoader) u.getReference(loader, u.objectFieldOffset(field));
@@ -144,9 +147,16 @@ public final class LoaderRegistry {
         }
     }
 
+    static Class<?> baseLoaderClass(Class<?> type) {
+        if (URLClassLoader.class.isAssignableFrom(type)) return URLClassLoader.class;
+        if (SecureClassLoader.class.isAssignableFrom(type)) return SecureClassLoader.class;
+        return ClassLoader.class;
+    }
+
     private static List<Field> loaderFields(Class<?> type) {
+        Class<?> stop = baseLoaderClass(type);
         var result = new ArrayList<Field>();
-        for (Class<?> owner = type; owner != null && owner != URLClassLoader.class; owner = owner.getSuperclass()) {
+        for (Class<?> owner = type; owner != null && owner != stop; owner = owner.getSuperclass()) {
             for (Field field : owner.getDeclaredFields()) {
                 if (!Modifier.isStatic(field.getModifiers()) && ClassLoader.class.isAssignableFrom(field.getType()))
                     result.add(field);
@@ -226,33 +236,22 @@ public final class LoaderRegistry {
             out.writeInt(loaderId(loader.getParent()));
             out.writeInt(loaderId(loader.getClass().getClassLoader()));
             if (loader instanceof URLClassLoader urls) {
+                out.writeByte(KIND_URL);
                 out.writeInt(urls.getURLs().length);
                 for (URL url : urls.getURLs()) out.writeUTF(url.toExternalForm());
-                var refs = new ArrayList<Map.Entry<Field, Integer>>();
-                if (loader.getClass() != URLClassLoader.class) {
-                    Unsafe u = Unsafe.getUnsafe();
-                    for (Field field : loaderFields(loader.getClass())) {
-                        var child = (ClassLoader) u.getReference(loader, u.objectFieldOffset(field));
-                        if (child != null) {
-                            int childId = loaderId(child);
-                            if (childId >= 0 && childId < i) refs.add(Map.entry(field, childId));
-                        }
-                    }
-                }
-                out.writeInt(refs.size());
-                for (var ref : refs) {
-                    out.writeUTF(ref.getKey().getDeclaringClass().getName());
-                    out.writeUTF(ref.getKey().getName());
-                    out.writeInt(ref.getValue());
-                }
+                writeLoaderRefs(out, loader, i);
             } else if (name.equals(JANINO)) {
+                out.writeByte(KIND_JANINO);
                 var cache = scripts(loader);
                 out.writeInt(cache.size());
                 for (var script : cache.entrySet()) {
                     out.writeUTF(script.getKey());
                     out.writeInt(pool.intern(script.getValue()));
                 }
-            } else if (!name.equals(SCRIPTS)) throw new IOException("Unknown loader " + name);
+            } else {
+                out.writeByte(KIND_LOADER);
+                writeLoaderRefs(out, loader, i);
+            }
         }
         out.writeInt(types.size());
         for (Class<?> type : types) {
@@ -295,6 +294,15 @@ public final class LoaderRegistry {
             pool[i] = in.readNBytes(length);
         }
         registry.readLoaders(in, pool);
+        ClassLoader scriptLoader = null;
+        if (!registry.coreCaches.isEmpty()) {
+            for (ClassLoader loader : registry.loaders) {
+                if (loader != null && loader.getClass().getName().equals(JANINO)) {
+                    if (scriptLoader != null) throw new IOException("Ambiguous AI Tweaks script loader");
+                    scriptLoader = loader;
+                }
+            }
+        }
         int count = in.readInt();
         for (int i = 0; i < count; i++) {
             int host = in.readInt();
@@ -312,6 +320,13 @@ public final class LoaderRegistry {
                 type = registry.defineOrLoad(loader, name, code < 0 ? null : pool[code],
                         location.isEmpty() ? null : url(location));
                 if (type.getClassLoader() != loader) throw new IOException("Changed defining loader for " + name);
+            }
+            // classId records supertypes before their subclasses. Reuse those exact
+            // classes for CoreLoader's script delegation until the heap is committed.
+            if (scriptLoader != null
+                    && (type.getClassLoader() == scriptLoader || type.getClassLoader() == scriptLoader.getParent())
+                    && !type.getName().startsWith("com.genir.aitweaks.core.") && !type.isHidden()) {
+                for (var cache : registry.coreCaches) cache.putIfAbsent(type.getName(), type);
             }
             if (registry.classId(type) != i) throw new IOException("Duplicate class " + type);
         }
@@ -333,35 +348,96 @@ public final class LoaderRegistry {
             }
             ClassLoader parent = loader(in.readInt());
             Class<?> type = Class.forName(name, false, loader(in.readInt()));
+            byte kind = in.readByte();
             ClassLoader result;
-            if (URLClassLoader.class.isAssignableFrom(type)) {
+            if (kind == KIND_URL) {
                 var urls = new URL[in.readInt()];
                 for (int j = 0; j < urls.length; j++) urls[j] = url(in.readUTF());
                 result = newUrlLoader(type.asSubclass(URLClassLoader.class), urls, parent);
-                Unsafe u = Unsafe.getUnsafe();
-                for (int j = in.readInt(); j > 0; j--) {
-                    String owner = in.readUTF();
-                    String fieldName = in.readUTF();
-                    ClassLoader child = loader(in.readInt());
-                    Field target = null;
-                    for (Field field : loaderFields(type)) {
-                        if (field.getDeclaringClass().getName().equals(owner) && field.getName().equals(fieldName)) {
-                            target = field;
-                            break;
-                        }
-                    }
-                    if (target == null) throw new IOException("Missing loader field " + owner + "." + fieldName);
-                    u.putReference(result, u.objectFieldOffset(target), child);
-                }
-            } else if (name.equals(SCRIPTS) || name.equals(JANINO)) {
+                readLoaderRefs(in, type, result);
+                seedTempMaps(type, result);
+            } else if (kind == KIND_JANINO) {
                 result = type.asSubclass(ClassLoader.class).getConstructor(ClassLoader.class).newInstance(parent);
-                if (name.equals(JANINO)) {
-                    var cache = scripts(result);
-                    for (int j = in.readInt(); j > 0; j--) cache.put(in.readUTF(), pool[in.readInt()]);
-                }
-            } else throw new IOException("Unknown loader " + name);
+                var cache = scripts(result);
+                for (int j = in.readInt(); j > 0; j--) cache.put(in.readUTF(), pool[in.readInt()]);
+            } else if (kind == KIND_LOADER) {
+                result = newGenericLoader(type.asSubclass(ClassLoader.class), parent);
+                readLoaderRefs(in, type, result);
+                seedTempMaps(type, result);
+            } else throw new IOException("Unknown loader kind " + kind + " for " + name);
             loaders.add(result);
         }
+    }
+
+    private void writeLoaderRefs(DataOutputStream out, ClassLoader loader, int selfId) throws IOException {
+        var refs = new ArrayList<Map.Entry<Field, Integer>>();
+        if (loader.getClass() != baseLoaderClass(loader.getClass())) {
+            Unsafe u = Unsafe.getUnsafe();
+            for (Field field : loaderFields(loader.getClass())) {
+                var child = (ClassLoader) u.getReference(loader, u.objectFieldOffset(field));
+                if (child != null) {
+                    int childId = loaderId(child);
+                    if (childId >= 0 && childId < selfId) refs.add(Map.entry(field, childId));
+                }
+            }
+        }
+        out.writeInt(refs.size());
+        for (var ref : refs) {
+            out.writeUTF(ref.getKey().getDeclaringClass().getName());
+            out.writeUTF(ref.getKey().getName());
+            out.writeUTF(ref.getKey().getType().descriptorString());
+            out.writeInt(ref.getValue());
+        }
+    }
+
+    private void readLoaderRefs(DataInputStream in, Class<?> type, ClassLoader result) throws IOException {
+        Unsafe u = Unsafe.getUnsafe();
+        for (int j = in.readInt(); j > 0; j--) {
+            String owner = in.readUTF();
+            String fieldName = in.readUTF();
+            String fieldDesc = in.readUTF();
+            ClassLoader child = loader(in.readInt());
+            Field target = null;
+            for (Field field : loaderFields(type)) {
+                if (field.getDeclaringClass().getName().equals(owner)
+                        && field.getName().equals(fieldName)
+                        && field.getType().descriptorString().equals(fieldDesc)) {
+                    if (target != null) throw new IOException("Ambiguous loader field " + owner + "." + fieldName);
+                    target = field;
+                }
+            }
+            if (target == null || !target.getType().isInstance(child))
+                throw new IOException("Incompatible loader field " + owner + "." + fieldName);
+            u.putReference(result, u.objectFieldOffset(target), child);
+        }
+    }
+
+    // Pre-seed null Map fields on custom ClassLoader subclasses (e.g. AI Tweaks CoreLoader.cache)
+    // so Unsafe.defineClass -> loadClass() does not NPE before HeapSnapshot restores real fields.
+    private void seedTempMaps(Class<?> type, ClassLoader result) {
+        Class<?> stop = baseLoaderClass(type);
+        if (type == stop) return;
+        Unsafe u = Unsafe.getUnsafe();
+        for (Class<?> owner = type; owner != null && owner != stop; owner = owner.getSuperclass()) {
+            for (Field field : owner.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                Class<?> ft = field.getType();
+                if (ft != Map.class && ft != java.util.concurrent.ConcurrentMap.class) continue;
+                long offset = u.objectFieldOffset(field);
+                if (u.getReference(result, offset) != null) continue;
+                var map = new java.util.concurrent.ConcurrentHashMap<Object, Object>();
+                u.putReference(result, offset, map);
+                if (owner.getName().equals(AI_CORE) && field.getName().equals("cache")) coreCaches.add(map);
+                tempMaps.computeIfAbsent(result, _ -> new ArrayList<>()).add(map);
+            }
+        }
+    }
+
+    private static ClassLoader newGenericLoader(Class<? extends ClassLoader> type, ClassLoader parent)
+            throws ReflectiveOperationException {
+        Class<?> baseType = baseLoaderClass(type);
+        var baseCtor = baseType.getDeclaredConstructor(ClassLoader.class);
+        return instantiate(type, baseCtor, parent);
     }
 
     // Subclasses such as AI Tweaks' BootstrapLoader/CoreLoader may lack a (URL[], ClassLoader) constructor.
@@ -370,13 +446,18 @@ public final class LoaderRegistry {
             throws ReflectiveOperationException {
         if (type == URLClassLoader.class) return new URLClassLoader(urls, parent);
         var baseCtor = URLClassLoader.class.getDeclaredConstructor(URL[].class, ClassLoader.class);
+        return instantiate(type, baseCtor, urls, parent);
+    }
+
+    private static ClassLoader instantiate(Class<?> type, Constructor<?> baseCtor, Object... args)
+            throws ReflectiveOperationException {
         var factoryClass = Class.forName("jdk.internal.reflect.ReflectionFactory");
         var getFactory = factoryClass.getDeclaredMethod("getReflectionFactory");
         getFactory.setAccessible(true);
         var gen = factoryClass.getDeclaredMethod("generateConstructor", Class.class, Constructor.class);
         gen.setAccessible(true);
         var ctor = (Constructor<?>) gen.invoke(getFactory.invoke(null), type, baseCtor);
-        return (ClassLoader) ctor.newInstance(urls, parent);
+        return (ClassLoader) ctor.newInstance(args);
     }
 
     // privateLookupIn loses MODULE across mod loaders. Hidden nestmates require full privilege.
@@ -412,7 +493,10 @@ public final class LoaderRegistry {
             remember(loader, name, code);
             var domain = domains.computeIfAbsent(source,
                     url -> new ProtectionDomain(new CodeSource(url, (Certificate[]) null), null));
-            return Unsafe.getUnsafe().defineClass(name, code, 0, code.length, loader, domain);
+            Class<?> defined = Unsafe.getUnsafe().defineClass(name, code, 0, code.length, loader, domain);
+            var maps = tempMaps.get(loader);
+            if (maps != null) for (var map : maps) map.put(name, defined);
+            return defined;
         }
         return Class.forName(name, false, loader);
     }

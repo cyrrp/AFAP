@@ -17,7 +17,6 @@ import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.ForkJoinTask;
 import java.util.regex.Pattern;
-import java.util.zip.ZipFile;
 
 import static java.nio.file.StandardCopyOption.*;
 import static java.nio.file.StandardOpenOption.*;
@@ -25,7 +24,7 @@ import static java.nio.file.StandardOpenOption.*;
 /** One writer per cache. A profile becomes visible only after publish succeeds. */
 public final class ProfileStore implements AutoCloseable {
     // Bump when snapshot layout or restore semantics change. Agent builds are not profile inputs.
-    static final String FORMAT_VERSION = "afap-v4";
+    static final String FORMAT_VERSION = "afap-v5";
     public enum Kind { TEXTURE, AUDIO, SCRIPTS }
     public record MediaRef(Kind kind, String hash) {}
     private record Slice(long offset, int length) {}
@@ -170,10 +169,7 @@ public final class ProfileStore implements AutoCloseable {
             slice = index.get(ref);
         }
         if (slice == null) throw new IOException("Unknown media " + ref);
-        byte[] raw = read(media.resolve(packFile(ref.kind)), slice);
-        if (!HexFormat.of().formatHex(sha256().digest(raw)).equals(ref.hash))
-            throw new IOException("Wrong media content " + ref);
-        return raw;
+        return read(media.resolve(packFile(ref.kind)), slice);
     }
 
     // Decode entries share the writer lock, never the restore index. A broken entry is replaceable.
@@ -339,27 +335,32 @@ public final class ProfileStore implements AutoCloseable {
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.isDirectory(miko)) scans.add(scan(miko, 1, cache));
         String enabled = Files.readString(enabledFile);
-        for (Path dir : enabledMods(config, enabled)) scans.add(scan(dir, 3, cache));
+        var modsList = enabledMods(config, enabled);
+        for (Path dir : modsList) scans.add(scan(dir, 3, cache));
         var digest = sha256();
         add(digest, FORMAT_VERSION);
         add(digest, Runtime.version().toString());
         add(digest, config.gameDir().toString());
         if (flags == null) flags = List.of(VM.getRuntimeArguments());
-        for (String flag : flags) add(digest, flag.strip().replace('\\', '/'));
-        add(digest, enabled);
-        for (Path file : List.of(config.modDir().resolve("afap.properties"),
-                config.gameDir().resolve("Miko_Simple.txt"),
-                core.resolve("Miko_Simple.txt"),
-                core.resolve("vmparams"), core.resolve("fr.vmparams"))) {
-            add(digest, file.getFileName().toString());
-            if (Files.exists(file)) digest.update(Files.readAllBytes(file));
+        for (String flag : flags) {
+            String clean = flag.strip().replace('\\', '/');
+            if (ignoredFlag(clean)) continue;
+            add(digest, clean);
         }
+        for (Path dir : modsList) add(digest, dir.getFileName().toString());
         try {
             for (var scan : scans) digest.update(scan.join());
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean ignoredFlag(String flag) {
+        return flag.startsWith("-Xms") || flag.startsWith("-Xmx") || flag.startsWith("-Xss")
+                || flag.startsWith("-Xlog:") || flag.startsWith("-Dafap.")
+                || flag.startsWith("-Djdk.xml.") || flag.startsWith("-Djava.xml.")
+                || (flag.startsWith("-javaagent:") && flag.contains("AFAPAgent.jar"));
     }
 
     private static List<Path> enabledMods(AfapConfig config, String enabled) throws IOException {
@@ -381,7 +382,10 @@ public final class ProfileStore implements AutoCloseable {
         }
         var roots = new ArrayList<Path>();
         for (String id : wanted) {
-            if (!found.containsKey(id)) throw new IOException("Missing enabled mod " + id);
+            if (!found.containsKey(id)) {
+                AfapAgent.log("skipping missing enabled mod " + id);
+                continue;
+            }
             for (Path dir : found.get(id)) if (!dir.equals(config.modDir())) roots.add(dir);
         }
         return roots;
@@ -441,9 +445,12 @@ public final class ProfileStore implements AutoCloseable {
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(skip)) return FileVisitResult.SKIP_SUBTREE;
-                if (!dir.equals(root)
-                        && dir.getParent().getFileName().toString().toLowerCase(Locale.ROOT).contains("graphicslib")
-                        && dir.getFileName().toString().equals("cache")) return FileVisitResult.SKIP_SUBTREE;
+                String dirName = dir.getFileName().toString();
+                if (!dir.equals(root)) {
+                    if (dirName.equals(".git") || dirName.equals(".build")) return FileVisitResult.SKIP_SUBTREE;
+                    if (dir.getParent().getFileName().toString().toLowerCase(Locale.ROOT).contains("graphicslib")
+                            && dirName.equalsIgnoreCase("cache")) return FileVisitResult.SKIP_SUBTREE;
+                }
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
                 children.add(scan(dir, depth - 1, skip));
                 return FileVisitResult.SKIP_SUBTREE;
@@ -451,18 +458,14 @@ public final class ProfileStore implements AutoCloseable {
 
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 String name = file.toString().substring(prefix);
-                if (name.endsWith(".log") || name.startsWith("starsector.log.")) return FileVisitResult.CONTINUE;
+                String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".log") || lower.endsWith(".bak") || lower.endsWith(".old")
+                        || lower.endsWith(".tmp") || lower.contains(".afap-") || lower.startsWith("starsector.log.")
+                        || lower.equals("thumbs.db") || lower.equals("desktop.ini") || lower.equals(".ds_store"))
+                    return FileVisitResult.CONTINUE;
                 out.writeUTF(name);
                 out.writeLong(attrs.size());
                 out.writeLong(attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS));
-                if (name.regionMatches(true, name.length() - 4, ".jar", 0, 4)) {
-                    try (var jar = new ZipFile(file.toFile()); var header = Files.newInputStream(file)) {
-                        out.write(header.readNBytes(64));
-                        out.writeInt(jar.size());
-                        var manifest = jar.getEntry("META-INF/MANIFEST.MF");
-                        out.writeLong(manifest == null ? -1 : manifest.getCrc());
-                    }
-                }
                 return FileVisitResult.CONTINUE;
             }
         });

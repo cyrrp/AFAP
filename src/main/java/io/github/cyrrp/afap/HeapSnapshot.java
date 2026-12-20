@@ -37,14 +37,23 @@ public final class HeapSnapshot {
         return result;
     }
 
+    static boolean isLauncherPrefs(Class<?> type) {
+        if (!type.getName().startsWith("com.fs.starfarer.launcher.")) return false;
+        for (Field field : type.getDeclaredFields()) {
+            if (field.getType() == java.util.prefs.Preferences.class) return true;
+        }
+        return false;
+    }
+
     private static boolean gameClass(Class<?> type) {
         String name = type.getName();
         if (name.startsWith("com.fs."))
-            return !name.startsWith("com.fs.state.") && !name.startsWith("com.fs.starfarer.launcher.C")
+            return !name.startsWith("com.fs.state.") && !isLauncherPrefs(type)
                     && !name.startsWith("com.fs.starfarer.StarfarerLauncher")
                     && !name.equals("com.fs.graphics.L") && !name.equals("com.fs.graphics.util.GLListManager");
         if (name.startsWith("com.genir.renderer.")) return name.endsWith(".loading.ScriptStore");
         if (name.startsWith("kotlin.") || name.startsWith("kotlinx.") || name.startsWith("io.github.cyrrp.afap.")
+                || name.startsWith("com.starsector.maptelemetry.") || name.startsWith("com.starsector.prepatcher.")
                 || name.startsWith("org.objectweb.asm.") || name.startsWith("com.github.luben.zstd.")) return false;
         String loader = type.getClassLoader().getClass().getName();
         return type.getClassLoader() instanceof java.net.URLClassLoader || loader.endsWith("JaninoClassLoader")
@@ -252,13 +261,18 @@ public final class HeapSnapshot {
             while (scannedLoaders < registry.loaderCount()) {
                 int id = scannedLoaders++;
                 ClassLoader loader = registry.loader(id);
-                if (!(loader instanceof URLClassLoader) || loader.getClass() == URLClassLoader.class) continue;
                 Class<?> type = loader.getClass();
+                Class<?> stop = LoaderRegistry.baseLoaderClass(type);
+                if (type == stop || type.getName().endsWith("MultiThreadedJaninoClassLoader")) continue;
                 Slot[] slots = loaderLayouts.get(type);
                 if (slots == null) {
-                    slots = layout(type, URLClassLoader.class);
+                    slots = layout(type, stop);
                     if (slots.length == 0) continue;
                     loaderLayouts.put(type, slots);
+                    for (var slot : slots) {
+                        registry.classId(slot.field.getDeclaringClass());
+                        registry.classId(slot.field.getType());
+                    }
                 }
                 customLoaders.add(id);
                 for (var slot : slots) slot.write(loaderValues, loader, this);
@@ -364,6 +378,10 @@ public final class HeapSnapshot {
                 if (slots == null) {
                     slots = layout(type);
                     layouts.put(type, slots);
+                    for (var slot : slots) {
+                        registry.classId(slot.field.getDeclaringClass());
+                        registry.classId(slot.field.getType());
+                    }
                 }
                 out.writeInt(registry.classId(type));
                 for (var slot : slots) slot.write(fields, value, this);
@@ -446,7 +464,7 @@ public final class HeapSnapshot {
             int loaderLayoutCount = in.readInt();
             for (int i = 0; i < loaderLayoutCount; i++) {
                 Class<?> type = registry.resolveClass(in.readInt());
-                Slot[] slots = layout(type, URLClassLoader.class);
+                Slot[] slots = layout(type, LoaderRegistry.baseLoaderClass(type));
                 if (slots.length != in.readInt()) throw new IOException("Changed loader layout " + type);
                 for (var slot : slots) slot.validate(in, registry);
                 loaderLayouts.put(type, slots);

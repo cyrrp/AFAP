@@ -59,11 +59,14 @@ final class BytecodeHooks implements ClassFileTransformer {
                 default -> false;
             };
             boolean display = !capture && name.equals(DISPLAY);
-            if (!display && !freeze && !gpu && !name.equals(LOADER) && !name.equals("sound/new")
+            boolean soundCandidate = name.startsWith("sound/");
+            if (!display && !freeze && !gpu && !soundCandidate && !name.equals(LOADER)
                     && !name.equals(capture ? SOUND : AL)) return null;
 
             var node = new ClassNode();
             new ClassReader(bytes).accept(node, 0);
+            String soundMapField = soundCandidate ? soundBufferMapField(node) : null;
+            if (soundCandidate && soundMapField == null && !freeze) return null;
             if (freeze) {
                 node.methods.removeIf(m -> m.name.equals("<clinit>"));
                 for (FieldNode field : node.fields) field.value = constant(field.desc, field.value);
@@ -74,7 +77,7 @@ final class BytecodeHooks implements ClassFileTransformer {
                 if (display && method.name.equals("create") && method.desc.equals("(Lorg/lwjgl/opengl/PixelFormat;)V"))
                     method.instructions.insert(call("AfapAgent", "prepare", "()V"));
                 if (gpu) graphics(method);
-                if (name.equals("sound/new") || name.equals(SOUND) || name.equals(AL)) audio(name, method);
+                if (soundMapField != null || name.equals(SOUND) || name.equals(AL)) audio(name, method, soundMapField);
             }
             var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
@@ -282,12 +285,45 @@ final class BytecodeHooks implements ClassFileTransformer {
         }
     }
 
-    private void audio(String owner, MethodNode method) {
-        if (owner.equals("sound/new") && method.name.equals("<init>")) {
+    // Locate the obfuscated sound manager's HashMap<String, Integer> buffer table structurally (works on RC8 and RC10).
+    static String soundBufferMapField(ClassNode node) {
+        String map = "java/util/HashMap";
+        for (FieldNode field : node.fields) {
+            if (!field.desc.equals("L" + map + ";") || (field.access & ACC_STATIC) != 0) continue;
+            boolean init = false, match = false;
+            for (MethodNode method : node.methods) {
+                int state = 0;
+                for (var insn : method.instructions) {
+                    if (method.name.equals("<init>") && fieldInsn(insn, node.name, field, PUTFIELD)) init = true;
+                    if (state == 0 && fieldInsn(insn, node.name, field, GETFIELD)) state = 1;
+                    if (state == 1 && methodInsn(insn, map, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")) state = 2;
+                    if (state == 2 && methodInsn(insn, AL, "alGenBuffers", "(Ljava/nio/IntBuffer;)V")) state = 3;
+                    if (state == 3 && methodInsn(insn, AL, "alBufferData", "(IILjava/nio/ByteBuffer;I)V")) state = 4;
+                    if (state == 4 && fieldInsn(insn, node.name, field, GETFIELD)) state = 5;
+                    if (state == 5 && methodInsn(insn, map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"))
+                        match = true;
+                }
+            }
+            if (init && match) return field.name;
+        }
+        return null;
+    }
+
+    private static boolean fieldInsn(AbstractInsnNode insn, String owner, FieldNode field, int opcode) {
+        return insn instanceof FieldInsnNode f && f.getOpcode() == opcode
+                && f.owner.equals(owner) && f.name.equals(field.name) && f.desc.equals(field.desc);
+    }
+
+    private static boolean methodInsn(AbstractInsnNode insn, String owner, String name, String desc) {
+        return insn instanceof MethodInsnNode m && m.owner.equals(owner) && m.name.equals(name) && m.desc.equals(desc);
+    }
+
+    private void audio(String owner, MethodNode method, String soundMapField) {
+        if (soundMapField != null && method.name.equals("<init>")) {
             atReturn(method, () -> {
                 var code = new InsnList();
                 code.add(new VarInsnNode(ALOAD, 0));
-                code.add(new FieldInsnNode(GETFIELD, owner, "for", "Ljava/util/HashMap;"));
+                code.add(new FieldInsnNode(GETFIELD, owner, soundMapField, "Ljava/util/HashMap;"));
                 code.add(call("AudioSnapshot", "register", "(Ljava/util/Map;)V"));
                 return code;
             });

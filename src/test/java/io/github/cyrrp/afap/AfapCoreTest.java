@@ -35,6 +35,7 @@ public final class AfapCoreTest {
         Path dir = Files.createTempDirectory("afap-test-");
         try {
             var config = fixture(dir);
+            malformedJars(config);
             profiles(config);
             luna(config);
             warm(config);
@@ -82,14 +83,47 @@ public final class AfapCoreTest {
         return AfapConfig.load(afap);
     }
 
+    private static void malformedJars(AfapConfig config) throws Exception {
+        Path dir = Files.createDirectories(config.gameDir().resolve("mods/Demo Mod/jars"));
+        Path jar = dir.resolve("Placeholder.JAR");
+        String original = ProfileStore.fingerprint(config, FLAGS);
+        Files.createFile(jar);
+        String empty = ProfileStore.fingerprint(config, FLAGS);
+        assert !empty.equals(original);
+        Files.writeString(jar, "fixture");
+        String fixture = ProfileStore.fingerprint(config, FLAGS);
+        assert !fixture.equals(empty);
+        assert fixture.equals(ProfileStore.fingerprint(config, FLAGS));
+        Files.delete(jar);
+        assert original.equals(ProfileStore.fingerprint(config, FLAGS));
+        // .build directories and missing enabled mod IDs are ignored instead of failing startup.
+        Path buildJar = Files.createDirectories(config.gameDir().resolve("mods/Demo Mod/.build")).resolve("fake.jar");
+        Files.writeString(buildJar, "not-a-zip");
+        assert original.equals(ProfileStore.fingerprint(config, FLAGS));
+        Files.delete(buildJar);
+        Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[\"demo\",\"missing_mod_id\"]}");
+        assert original.equals(ProfileStore.fingerprint(config, FLAGS));
+        Files.writeString(config.gameDir().resolve("mods/enabled_mods.json"), "{\"enabledMods\":[\"demo\"]}");
+        System.out.println("PASS malformed JARs, .build skip, and missing enabled mod tolerance");
+    }
+
     private static void profiles(AfapConfig config) throws Exception {
         Files.createDirectories(config.gameDir().resolve("mikohime/windows"));
         String fingerprint = ProfileStore.fingerprint(config, FLAGS);
         assert !fingerprint.equals(ProfileStore.fingerprint(config, FLAGS.reversed()));
         assert fingerprint.equals(ProfileStore.fingerprint(config, FLAGS));
-        for (String file : List.of("mods/Demo Mod/asset.txt", "mods/Duplicate/mod_info.json", "mods/AFAP/afap.properties",
-                "starsector-core/vmparams", "starsector-core/fr.vmparams", "mods/enabled_mods.json",
-                "Miko_Simple.txt", "mikohime/windows/OpenAL64.dll", "mikohime/miko_jxp.properties")) {
+        // Non-semantic JVM flags, afap.properties, and raw launcher files must not bust the cache.
+        assert fingerprint.equals(ProfileStore.fingerprint(config, List.of(
+                "-Xmx16g", "-Xms16g", "-Xlog:gc+init", "-Dafap.verboseLog=true", "-Dafap.forceRebuild=true",
+                "-Djdk.xml.maxElementDepth=0", "-javaagent:../mods/AFAP/agent/AFAPAgent.jar",
+                "-javaagent:fr.jar", "-javaagent:prepatcher.jar")));
+        for (String ignored : List.of("mods/AFAP/afap.properties", "Miko_Simple.txt",
+                "starsector-core/fr.vmparams.afap-install-1")) {
+            Files.writeString(config.gameDir().resolve(ignored), " ", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            assert fingerprint.equals(ProfileStore.fingerprint(config, FLAGS)) : ignored;
+        }
+        for (String file : List.of("mods/Demo Mod/asset.txt", "mods/Duplicate/mod_info.json",
+                "mikohime/windows/OpenAL64.dll", "mikohime/miko_jxp.properties")) {
             Files.writeString(config.gameDir().resolve(file), " ", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             String next = ProfileStore.fingerprint(config, FLAGS);
             assert !next.equals(fingerprint) : file;
@@ -605,6 +639,7 @@ public final class AfapCoreTest {
     }
 
     private static URLClassLoader customLoaderRoot;
+    private static Class<?> customLoadedClass;
 
     public static final class CustomCoreLoader extends URLClassLoader {
         private final Map<String, Class<?>> cache = new LinkedHashMap<>();
@@ -655,17 +690,28 @@ public final class AfapCoreTest {
         Class<?> coreType = Class.forName(CustomCoreLoader.class.getName(), true, bootstrap);
         assert coreType.getClassLoader() == bootstrap;
         var original = (URLClassLoader) coreType.getDeclaredConstructor().newInstance();
+        byte[] scriptBytes;
+        try (var in = AfapCoreTest.class.getResourceAsStream("/" + Script.class.getName().replace('.', '/') + ".class")) {
+            scriptBytes = Objects.requireNonNull(in).readAllBytes();
+        }
+        var captureReg = new LoaderRegistry(GAME);
+        Class<?> definedInCore = captureReg.defineOrLoad(original, Script.class.getName(), scriptBytes, null);
+        assert definedInCore.getClassLoader() == original;
         customLoaderRoot = original;
-        Field[] roots = {root("customLoaderRoot")};
+        customLoadedClass = definedInCore;
+        Field[] roots = {root("customLoaderRoot"), root("customLoadedClass")};
         try (var store = new ProfileStore(config, "custom-loader")) {
-            HeapSnapshot.capture(store, new LoaderRegistry(GAME), roots);
+            HeapSnapshot.capture(store, captureReg, roots);
             store.publish();
             customLoaderRoot = null;
+            customLoadedClass = null;
             int beforeRestore = CustomBootstrapLoader.ctorCalls;
             var registry = LoaderRegistry.restore(store, GAME);
             HeapSnapshot.restore(store, registry, roots);
             assert CustomBootstrapLoader.ctorCalls == beforeRestore;
             assert customLoaderRoot != null && customLoaderRoot != original;
+            assert customLoadedClass != null && customLoadedClass != definedInCore;
+            assert customLoadedClass.getClassLoader() == customLoaderRoot;
             assert customLoaderRoot.getClass().getName().equals(CustomCoreLoader.class.getName());
             assert customLoaderRoot.getClass().getClassLoader() instanceof CustomBootstrapLoader;
             var restoredBootstrap = (CustomBootstrapLoader) customLoaderRoot.getClass().getClassLoader();
@@ -675,7 +721,7 @@ public final class AfapCoreTest {
             assert restoredBootstrap.marker == 42;
             // Verify restored CoreLoader can load classes without NPE (cache is restored).
             assert customLoaderRoot.loadClass(String.class.getName()) == String.class;
-            System.out.println("PASS custom URLClassLoader chain (BootstrapLoader -> asmLoader -> CoreLoader)");
+            System.out.println("PASS custom URLClassLoader chain (BootstrapLoader -> asmLoader -> CoreLoader + defineClass)");
         } finally {
             original.close();
             bootstrap.asmLoader.close();
@@ -688,6 +734,7 @@ public final class AfapCoreTest {
                 customLoaderRoot.close();
             }
             customLoaderRoot = null;
+            customLoadedClass = null;
         }
     }
 

@@ -135,10 +135,13 @@ public final class AudioSnapshot {
         Sample sample = samples.get(id);
         if (sample == null) return;
         try {
+            if (!AL.isCreated()) throw new IOException("Missing OpenAL context");
             byte[] bytes = store.readMedia(new ProfileStore.MediaRef(AUDIO, sample.hash));
             if (bytes.length != sample.size) throw new IOException("Invalid PCM size");
             var buffer = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.nativeOrder());
-            while (alGetError() != AL_NO_ERROR) {}
+            int err = AL_NO_ERROR;
+            for (int n = 0; n < 32 && (err = alGetError()) != AL_NO_ERROR; n++) {}
+            if (err != AL_NO_ERROR) throw new IOException("Stuck OpenAL error 0x" + Integer.toHexString(err));
             alBufferData(id, sample.format, buffer.put(bytes).flip(), sample.rate);
             if (alGetError() != AL_NO_ERROR) throw new IOException("AL upload failed for " + id);
             samples.remove(id);
