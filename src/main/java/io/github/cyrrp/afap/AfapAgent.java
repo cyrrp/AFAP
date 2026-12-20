@@ -117,6 +117,7 @@ public final class AfapAgent {
         if (mode != Mode.CAPTURE || before == null) return;
         long start = System.nanoTime();
         try {
+            verifyCodex();
             var reads = LunaTracker.stop();
             WarmCapture.finish();
             hooks.removeTemporary(instrumentation);
@@ -173,6 +174,7 @@ public final class AfapAgent {
             GpuSnapshot.restore(store, image.gpu);
             var registry = classes.get();
             HeapSnapshot.restore(image.heap, registry);
+            verifyCodex();
             try { LunaTracker.reload(registry, reload); }
             catch (Throwable failure) { log("LunaSettings hot-reload warning " + failure); }
             reload = Set.of();
@@ -188,6 +190,22 @@ public final class AfapAgent {
         } catch (Throwable failure) {
             failed(failure);
         }
+    }
+
+    private static void verifyCodex() throws ReflectiveOperationException {
+        Class<?> title = Class.forName("com.fs.starfarer.title.TitleScreenState");
+        Class<?> codex = Class.forName("com.fs.starfarer.api.impl.codex.CodexDataV2");
+        if (!title.getField("initedCodex").getBoolean(null) || codex.getField("ROOT").get(null) == null
+                || !(codex.getField("ENTRIES").get(null) instanceof Map<?, ?> entries)
+                || entries.isEmpty() || entries.get(codex.getField("CAT_SHIPS").get(null)) == null
+                || entries.get(codex.getField("CAT_WEAPONS").get(null)) == null)
+            throw new IllegalStateException("Incomplete Codex checkpoint");
+        // resetInstance clears the singleton. Global still holds the temporary
+        // sector and factory until the game replaces both in setInstance.
+        Class<?> campaign = Class.forName("com.fs.starfarer.campaign.CampaignEngine");
+        if ((boolean) campaign.getMethod("hasInstance").invoke(null))
+            throw new IllegalStateException("Active campaign at Codex checkpoint");
+        log("initedCodex=true CodexDataV2.ENTRIES=" + entries.size() + " CampaignEngine.hasInstance=false");
     }
 
     private static void applyPreferences() throws ReflectiveOperationException {

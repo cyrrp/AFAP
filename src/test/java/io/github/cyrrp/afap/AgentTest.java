@@ -11,6 +11,7 @@ import static org.objectweb.asm.Opcodes.*;
 
 public final class AgentTest {
     private static final String LOADER = "com/fs/starfarer/loading/ResourceLoaderState";
+    private static final String TITLE = "com/fs/starfarer/title/TitleScreenState";
 
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && args[0].equals("publish")) {
@@ -110,14 +111,51 @@ public final class AgentTest {
         ClassNode a = parse(capture.transform(loader, LOADER, null, null, source));
         var body = a.methods.getFirst().instructions;
         assert a.methods.size() == 2 && ((MethodInsnNode) body.getFirst()).name.equals("begin");
-        assert body.get(1).getOpcode() == NOP && ((MethodInsnNode) body.get(2)).name.equals("capture");
+        assert body.size() == 3 && body.get(1).getOpcode() == NOP && body.getLast().getOpcode() == RETURN;
+
+        byte[] title = titleScreen();
+        body = parse(capture.transform(loader, TITLE, null, null, title)).methods.getFirst().instructions;
+        var skip = (JumpInsnNode) body.get(4);
+        assert skip.getOpcode() == IFNE && skip.label.getPrevious() instanceof MethodInsnNode hook
+                && hook.name.equals("capture") && hook.getPrevious() instanceof FieldInsnNode flag
+                && flag.getOpcode() == PUTSTATIC && flag.name.equals("initedCodex");
+        assert body.getLast().getOpcode() == RETURN;
         mode.set(null, RESTORE);
+        // The game's session assignment and initedCodex guard must both run.
+        assert restore.transform(loader, TITLE, null, null, title) == null;
         ClassNode b = parse(restore.transform(loader, LOADER, null, null, source));
         assert b.methods.size() == 1 && b.fields.getFirst().value.equals(2f);
         body = b.methods.getFirst().instructions;
         assert body.size() == 2 && ((MethodInsnNode) body.getFirst()).name.equals("restore");
         restore.finishRestore();
         assert parse(restore.transform(loader, LOADER, null, null, source)).methods.size() == 2;
+    }
+
+    private static byte[] titleScreen() {
+        var writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        writer.visit(V27, ACC_PUBLIC, TITLE, null, "java/lang/Object", null);
+        writer.visitField(ACC_STATIC, "initedCodex", "Z", null, null).visitEnd();
+        writer.visitField(ACC_PRIVATE, "session", "Ljava/util/Map;", null, null).visitEnd();
+        var init = writer.visitMethod(ACC_PUBLIC, "init", "(Ljava/util/Map;)V", null, null);
+        init.visitCode();
+        init.visitVarInsn(ALOAD, 0);
+        init.visitVarInsn(ALOAD, 1);
+        init.visitFieldInsn(PUTFIELD, TITLE, "session", "Ljava/util/Map;");
+        init.visitFieldInsn(GETSTATIC, TITLE, "initedCodex", "Z");
+        var done = new Label();
+        init.visitJumpInsn(IFNE, done);
+        String campaign = "com/fs/starfarer/campaign/CampaignEngine";
+        init.visitMethodInsn(INVOKESTATIC, campaign, "getInstance", "()L" + campaign + ";", false);
+        init.visitInsn(POP);
+        init.visitMethodInsn(INVOKESTATIC, "com/fs/starfarer/api/impl/codex/CodexDataV2", "init", "()V", false);
+        init.visitMethodInsn(INVOKESTATIC, campaign, "resetInstance", "()V", false);
+        init.visitInsn(ICONST_1);
+        init.visitFieldInsn(PUTSTATIC, TITLE, "initedCodex", "Z");
+        init.visitLabel(done);
+        init.visitInsn(RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        return writer.toByteArray();
     }
 
     private static ClassNode parse(byte[] bytes) {
