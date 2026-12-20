@@ -29,6 +29,8 @@ public final class AfapAgent {
     private static Image image;
     private static FutureTask<LoaderRegistry> classes;
     private static PrintStream logFile;
+    private static volatile boolean showOverlay;
+    static volatile RestoreOverlay overlay;
 
     private AfapAgent() {}
 
@@ -97,7 +99,8 @@ public final class AfapAgent {
                 GpuSnapshot.start(store);
                 AudioSnapshot.start(store);
             } else image = new Image(store);
-            hooks = new BytecodeHooks(mode, capture ? Set.of() : HeapSnapshot.frozen(store));
+            showOverlay = !capture && config.overlay() && System.getProperty("os.name", "").startsWith("Windows");
+            hooks = new BytecodeHooks(mode, capture ? Set.of() : HeapSnapshot.frozen(store), showOverlay);
             inst.addTransformer(hooks);
             if (capture) hooks.installTemporary(inst);
             if (config.verboseLog()) log("readyMs=" + (System.nanoTime() - start) / 1e6);
@@ -163,8 +166,33 @@ public final class AfapAgent {
     // FR has read game settings by Display.create. Resolve mods while it builds the GL context.
     public static synchronized void prepare() {
         if (mode != Mode.RESTORE || classes != null || image == null) return;
+        // Link Win32 concurrently with context creation. The window waits for restore().
+        if (showOverlay) {
+            try {
+                var current = new RestoreOverlay();
+                overlay = current;
+                current.start();
+            } catch (Throwable failure) {
+                overlay = null;
+                overlayError(failure);
+            }
+        }
         classes = new FutureTask<>(() -> LoaderRegistry.restore(image.classes, ClassLoader.getSystemClassLoader()));
         Thread.ofPlatform().daemon().name("AFAP classes").start(classes);
+    }
+
+    static void overlayError(Throwable failure) {
+        showOverlay = false;
+        try { log("overlay disabled: " + failure); }
+        catch (Throwable ignored) { /* Optional UI must never enter failed(). */ }
+    }
+
+    public static void menuRendered() {
+        var current = overlay;
+        if (current == null) return;
+        overlay = null;
+        try { current.stop(); }
+        catch (Throwable failure) { overlayError(failure); }
     }
 
     public static void restore() {
@@ -172,9 +200,22 @@ public final class AfapAgent {
         long start = System.nanoTime();
         try {
             prepare();
+            var progress = overlay;
+            if (progress != null) {
+                try {
+                    progress.windowThread = GpuSnapshot.windowThread();
+                    progress.started = start;
+                } catch (Throwable failure) {
+                    overlayError(failure);
+                    menuRendered();
+                }
+            }
             AudioSnapshot.restore(store, image.audio);
+            if (progress != null) progress.phase = RestoreOverlay.GPU;
             GpuSnapshot.restore(store, image.gpu);
+            if (progress != null) progress.phase = RestoreOverlay.CLASSES;
             var registry = classes.get();
+            if (progress != null) progress.phase = RestoreOverlay.HEAP;
             HeapSnapshot.restore(image.heap, registry);
             verifyCodex();
             PatchLibBridge.restore(registry);
@@ -190,6 +231,10 @@ public final class AfapAgent {
             LoaderRegistry.stopRecording();
             PatchLibBridge.verify();
             started = true;
+            if (progress != null) {
+                progress.restored = System.nanoTime();
+                progress.phase = RestoreOverlay.MENU;
+            }
             log("restored restoreMs=" + (System.nanoTime() - start) / 1e6);
         } catch (Throwable failure) {
             failed(failure);
@@ -253,6 +298,7 @@ public final class AfapAgent {
     }
 
     static synchronized void failed(Throwable failure) {
+        menuRendered();
         if (started) {
             log("runtime error, continuing gameplay: " + failure);
             trace(failure);

@@ -83,9 +83,17 @@ public final class GpuSnapshot {
         }
     }
 
-    private static Object render(Callable<Void> operation) throws Exception {
+    private static Object currentContext() throws ReflectiveOperationException {
         Class<?> manager = Class.forName("com.genir.renderer.bridge.context.ContextManager");
-        Object context = manager.getMethod("getThreadContext").invoke(null);
+        return manager.getMethod("getThreadContext").invoke(null);
+    }
+
+    static ExecutorService windowThread() throws ReflectiveOperationException {
+        return (ExecutorService) field(field(currentContext(), "exec"), "execActual");
+    }
+
+    private static Object render(Callable<Void> operation) throws Exception {
+        Object context = currentContext();
         Object executor = field(context, "exec");
         var flush = (Future<?>) executor.getClass().getMethod("swapFramesAndSync").invoke(executor);
         if (flush != null) flush.get();
@@ -135,6 +143,8 @@ public final class GpuSnapshot {
     }
 
     static void restore(ProfileStore source, byte[] data) throws Exception {
+        var progress = AfapAgent.overlay;
+        if (progress != null) progress.textures = textures;
         store = source;
         var in = new DataInputStream(new ByteArrayInputStream(data));
         Object context = render(() -> {

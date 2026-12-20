@@ -482,6 +482,8 @@ public final class HeapSnapshot {
             int size = in.readInt();
             if (size < 0 || size > footer / 4) throw new IOException("Invalid graph size");
             graph = new Object[size + 1];
+            var progress = AfapAgent.overlay;
+            if (progress != null) progress.heapTotal = size;
             int chunks = Math.ceilDiv(size, CHUNK);
             targets = new int[chunks][];
             offsets = new int[chunks * 2 + 1];
@@ -522,6 +524,7 @@ public final class HeapSnapshot {
         }
 
         private void parallel(int chunks, boolean allocate) throws IOException {
+            var progress = AfapAgent.overlay;
             try {
                 IntStream.range(0, chunks).parallel().forEach(chunk -> {
                     int start = 2 * chunk + (allocate ? 0 : 1);
@@ -544,6 +547,7 @@ public final class HeapSnapshot {
                             for (int id : targets[chunk]) fill(in, graph[id]);
                         }
                         exhausted(in);
+                        if (progress != null) progress.heapWork.addAndGet(limit - first);
                     } catch (IOException | ReflectiveOperationException e) {
                         throw new UncheckedIOException(new IOException("Heap chunk " + chunk, e));
                     }

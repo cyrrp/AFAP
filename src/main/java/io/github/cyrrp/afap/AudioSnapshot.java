@@ -83,10 +83,14 @@ public final class AudioSnapshot {
         store = source;
         var in = new DataInputStream(new ByteArrayInputStream(data));
         var entries = new TreeMap<Integer, Sample>();
-        for (int n = in.readInt(); n > 0; n--) {
+        var progress = AfapAgent.overlay;
+        int total = in.readInt();
+        if (progress != null) progress.audioTotal = total;
+        for (int n = total; n > 0; n--) {
             int id = in.readInt();
             var sample = new Sample(in.readInt(), in.readInt(), in.readInt(), in.readUTF());
             if (id <= 0 || id > 100000 || entries.put(id, sample) != null) throw new IOException("Invalid AL ID " + id);
+            if (progress != null && (n & 127) == 1) progress.audio = entries.size();
         }
         var saved = new HashMap<String, Integer>();
         for (int n = in.readInt(); n > 0; n--) saved.put(in.readUTF(), in.readInt());

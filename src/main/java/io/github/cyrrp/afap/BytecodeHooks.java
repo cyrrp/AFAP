@@ -39,10 +39,16 @@ final class BytecodeHooks implements ClassFileTransformer {
             JANINO + "$JavaSourceCompiler", LUNA);
     private Temporary temporary;
     private final boolean capture;
+    private final boolean overlay;
     private volatile Set<String> frozen;
 
     BytecodeHooks(AfapAgent.Mode mode, Set<String> frozen) {
+        this(mode, frozen, false);
+    }
+
+    BytecodeHooks(AfapAgent.Mode mode, Set<String> frozen, boolean overlay) {
         this.capture = mode == AfapAgent.Mode.CAPTURE;
+        this.overlay = overlay && mode == AfapAgent.Mode.RESTORE;
         this.frozen = frozen;
     }
 
@@ -56,6 +62,7 @@ final class BytecodeHooks implements ClassFileTransformer {
             if (capture) LoaderRegistry.remember(loader, name, bytes);
             if (name.startsWith("patchlib/")) return PatchLibBridge.hook(loader, name, bytes);
             boolean freeze = frozen.contains(name);
+            if (overlay && name.equals(TITLE) && !freeze) return menuHook(bytes);
             boolean gpu = name.startsWith(GL) && switch (name.substring(GL.length())) {
                 case "GL11", "GL30", "ARBFramebufferObject", "EXTFramebufferObject" -> true;
                 case "GL15", "GL20", "GL43" -> capture;
@@ -89,9 +96,36 @@ final class BytecodeHooks implements ClassFileTransformer {
             node.accept(writer);
             if (!AfapAgent.isActive() || freeze && !frozen.contains(name)) return null;
             if (freeze || !capture && name.equals(LOADER)) AfapAgent.mutating();
-            return writer.toByteArray();
+            byte[] result = writer.toByteArray();
+            if (overlay && name.equals(TITLE)) {
+                byte[] hooked = menuHook(result);
+                if (hooked != null) return hooked;
+            }
+            return result;
         } catch (Throwable failure) {
             AfapAgent.failed(new IllegalStateException("Hooking " + name, failure));
+            return null;
+        }
+    }
+
+    // Keep the optional edit separate so even a failed rewrite preserves the frozen class.
+    private static byte[] menuHook(byte[] bytes) {
+        try {
+            var node = new ClassNode();
+            new ClassReader(bytes).accept(node, 0);
+            var render = node.methods.stream().filter(m -> m.name.equals("render") && m.desc.equals("(F)V"))
+                    .findFirst().orElseThrow();
+            atReturn(render, () -> {
+                var code = new InsnList();
+                code.add(call("AfapAgent", "menuRendered", "()V"));
+                return code;
+            });
+            var writer = new ClassWriter(0);
+            node.accept(writer);
+            return writer.toByteArray();
+        } catch (Throwable failure) {
+            AfapAgent.overlayError(failure);
+            AfapAgent.menuRendered();
             return null;
         }
     }

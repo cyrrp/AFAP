@@ -37,6 +37,7 @@ public final class AgentTest {
         assert AfapAgent.select(new AfapConfig(dir, dir, dir, 1, true, true, false), true) == CAPTURE;
 
         shutdown(config);
+        overlay();
         var errors = new java.io.ByteArrayOutputStream();
         var original = System.err;
         try (var stream = new java.io.PrintStream(errors)) {
@@ -58,6 +59,47 @@ public final class AgentTest {
         String output = new String(child.getInputStream().readAllBytes());
         assert child.waitFor() == 79 && output.contains("exiting 79") : output;
         System.out.println("PASS mode selection, hooks, fallback, gameplay errors and startup exit 79");
+    }
+
+    private static void overlay() {
+        var progress = new RestoreOverlay();
+        progress.audio = 123;
+        progress.audioTotal = 246;
+        progress.classes = 1500;
+        progress.classTotal = 3000;
+        progress.heapTotal = 10_000_000;
+        progress.heapWork.set(5_000_000);
+        progress.restored = 4_300_000_000L;
+        assert progress.panel(RestoreOverlay.AUDIO, .1, 0).detail().equals("123 BUF");
+        assert progress.panel(RestoreOverlay.GPU, .3, 0).name().equals("GPU");
+        var classes = progress.panel(RestoreOverlay.CLASSES, 1, 0);
+        assert classes.detail().equals("1500 CLS") && classes.percent().equals("30%");
+        var heap = progress.panel(RestoreOverlay.HEAP, 3.7, 0);
+        assert heap.elapsed().equals("03.7s") && heap.detail().equals("5.0M OBJ");
+        var menu = progress.panel(RestoreOverlay.MENU, 4.9, .6);
+        assert menu.detail().equals("RESTORE 4.3s") && menu.percent().equals("WAIT");
+        assert menu.offset() > 0 && menu.offset() + menu.fill() <= 1;
+        var field = new RestoreOverlay.StarField();
+        int[] pixels = new int[1280 * 768];
+        var frame = java.lang.foreign.MemorySegment.ofArray(pixels);
+        field.draw(frame, 1280, 768, 0);
+        int[] first = pixels.clone();
+        long lit = Arrays.stream(first).filter(rgb -> rgb != 0).count();
+        assert lit > 400 && lit < 10_000;
+        field.draw(frame, 1280, 768, 1.0 / 60);
+        assert !Arrays.equals(first, pixels);
+        field.draw(frame, 1280, 768, 0);
+        assert Arrays.equals(first, pixels);
+        field.follow(640, 384, 1280, 768, .1);
+        field.draw(frame, 1280, 768, 0);
+        assert Arrays.equals(first, pixels);
+        field.follow(1100, 120, 1280, 768, .2);
+        field.draw(frame, 1280, 768, 0);
+        assert !Arrays.equals(first, pixels);
+        for (int i = 3; i <= 50; i++) field.follow(-1, 120, 1280, 768, i * .1);
+        field.draw(frame, 1280, 768, 0);
+        assert Arrays.equals(first, pixels);
+        System.out.println("PASS overlay counters, timer, star motion, cursor parallax and recentering");
     }
 
     private static void shutdown(AfapConfig config) throws Exception {
@@ -123,6 +165,15 @@ public final class AgentTest {
         mode.set(null, RESTORE);
         // The game's session assignment and initedCodex guard must both run.
         assert restore.transform(loader, TITLE, null, null, title) == null;
+        var ui = new BytecodeHooks(RESTORE, Set.of(TITLE), true);
+        var hooked = parse(ui.transform(loader, TITLE, null, null, title));
+        assert hooked.methods.getFirst().instructions.size() == parse(title).methods.getFirst().instructions.size();
+        var render = hooked.methods.getLast().instructions;
+        assert render.getLast().getOpcode() == RETURN && render.getLast().getPrevious() instanceof MethodInsnNode close
+                && close.name.equals("menuRendered");
+        // Even a completely unreadable optional target must not invoke failed() after mutation.
+        assert new BytecodeHooks(RESTORE, Set.of(), true).transform(loader, TITLE, null, null, new byte[0]) == null;
+        assert AfapAgent.isActive();
         ClassNode b = parse(restore.transform(loader, LOADER, null, null, source));
         assert b.methods.size() == 1 && b.fields.getFirst().value.equals(2f);
         body = b.methods.getFirst().instructions;
@@ -155,6 +206,11 @@ public final class AgentTest {
         init.visitInsn(RETURN);
         init.visitMaxs(0, 0);
         init.visitEnd();
+        var render = writer.visitMethod(ACC_PUBLIC, "render", "(F)V", null, null);
+        render.visitCode();
+        render.visitInsn(RETURN);
+        render.visitMaxs(0, 0);
+        render.visitEnd();
         return writer.toByteArray();
     }
 

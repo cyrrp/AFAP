@@ -6,7 +6,12 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 public record AfapConfig(Path modDir, Path gameDir, Path cacheDir, int compressionLevel,
-                         boolean enabled, boolean forceRebuild, boolean verboseLog) {
+                         boolean enabled, boolean forceRebuild, boolean verboseLog, boolean overlay) {
+    public AfapConfig(Path modDir, Path gameDir, Path cacheDir, int compressionLevel,
+                      boolean enabled, boolean forceRebuild, boolean verboseLog) {
+        this(modDir, gameDir, cacheDir, compressionLevel, enabled, forceRebuild, verboseLog, true);
+    }
+
     public AfapConfig {
         if (compressionLevel < 1 || compressionLevel > 22)
             throw new IllegalArgumentException("Expected compressionLevel in 1..22");
@@ -27,7 +32,7 @@ public record AfapConfig(Path modDir, Path gameDir, Path cacheDir, int compressi
         Path directory = cache.isBlank() ? modDir.resolve("cache") : modDir.resolve(cache).normalize();
         return new AfapConfig(modDir, root, directory, Integer.parseInt(option(properties, "compressionLevel", "1")),
                 flag(properties, "enabled", true), flag(properties, "forceRebuild", false),
-                flag(properties, "verboseLog", false));
+                flag(properties, "verboseLog", false), Boolean.parseBoolean(option(properties, "overlay", "true")));
     }
 
     private static String option(Properties p, String key, String fallback) {

@@ -70,13 +70,19 @@ public final class AfapCoreTest {
         }
         AfapConfig defaults = AfapConfig.load(afap);
         assert defaults.gameDir().equals(game) && defaults.enabled() && defaults.compressionLevel() == 1;
-        assert defaults.cacheDir().equals(afap.resolve("cache"));
-        Files.writeString(afap.resolve("afap.properties"), "cacheDir=../../cache\nverboseLog=true\n");
+        assert defaults.cacheDir().equals(afap.resolve("cache")) && defaults.overlay();
+        Files.writeString(afap.resolve("afap.properties"), "cacheDir=../../cache\nverboseLog=true\noverlay=false\n");
         System.setProperty("afap.forceRebuild", "true");
         try {
             var config = AfapConfig.load(afap);
             assert config.cacheDir().equals(game.resolve("cache")) && config.verboseLog() && config.forceRebuild();
+            assert !config.overlay();
+            System.setProperty("afap.overlay", "true");
+            assert AfapConfig.load(afap).overlay();
+            System.setProperty("afap.overlay", "false");
+            assert !AfapConfig.load(afap).overlay();
         } finally {
+            System.clearProperty("afap.overlay");
             System.clearProperty("afap.forceRebuild");
         }
         System.out.println("PASS configuration and overrides");

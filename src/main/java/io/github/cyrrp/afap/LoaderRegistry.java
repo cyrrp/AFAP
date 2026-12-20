@@ -304,6 +304,8 @@ public final class LoaderRegistry {
             }
         }
         int count = in.readInt();
+        var progress = AfapAgent.overlay;
+        if (progress != null) progress.classTotal = count;
         for (int i = 0; i < count; i++) {
             int host = in.readInt();
             Class<?> type;
@@ -329,6 +331,7 @@ public final class LoaderRegistry {
                 for (var cache : registry.coreCaches) cache.putIfAbsent(type.getName(), type);
             }
             if (registry.classId(type) != i) throw new IOException("Duplicate class " + type);
+            if (progress != null && ((i & 31) == 31 || i + 1 == count)) progress.classes = i + 1;
         }
         if (in.available() != 0) throw new IOException("Trailing class data");
         return registry;
