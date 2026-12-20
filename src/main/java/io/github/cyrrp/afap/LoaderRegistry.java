@@ -9,6 +9,7 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.*;
 import java.lang.invoke.MethodHandles.Lookup;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.net.*;
 import java.nio.ByteBuffer;
@@ -42,8 +43,10 @@ public final class LoaderRegistry {
     }
 
     static void enableAccess(Instrumentation instrumentation) {
+        var mod = LoaderRegistry.class.getModule();
         instrumentation.redefineModule(Object.class.getModule(), Set.of(),
-                Map.of("jdk.internal.misc", Set.of(LoaderRegistry.class.getModule())), Map.of(), Set.of(), Map.of());
+                Map.of("jdk.internal.misc", Set.of(mod)),
+                Map.of("jdk.internal.reflect", Set.of(mod)), Set.of(), Map.of());
     }
 
     static void installLambdaCapture(Instrumentation instrumentation, boolean capture) throws Exception {
@@ -127,6 +130,8 @@ public final class LoaderRegistry {
     }
 
     ClassLoader loader(int id) { return loaders.get(id); }
+    int baseLoaderCount() { return base; }
+    int loaderCount() { return loaders.size(); }
 
     public int classId(Class<?> type) {
         Integer old = ids.get(type);
@@ -281,9 +286,7 @@ public final class LoaderRegistry {
             if (URLClassLoader.class.isAssignableFrom(type)) {
                 var urls = new URL[in.readInt()];
                 for (int j = 0; j < urls.length; j++) urls[j] = url(in.readUTF());
-                var ctor = type.asSubclass(URLClassLoader.class).getDeclaredConstructor(URL[].class, ClassLoader.class);
-                ctor.setAccessible(true);
-                result = ctor.newInstance(urls, parent);
+                result = newUrlLoader(type.asSubclass(URLClassLoader.class), urls, parent);
             } else if (name.equals(SCRIPTS) || name.equals(JANINO)) {
                 result = type.asSubclass(ClassLoader.class).getConstructor(ClassLoader.class).newInstance(parent);
                 if (name.equals(JANINO)) {
@@ -293,6 +296,21 @@ public final class LoaderRegistry {
             } else throw new IOException("Unknown loader " + name);
             loaders.add(result);
         }
+    }
+
+    // Subclasses such as AI Tweaks' BootstrapLoader/CoreLoader may lack a (URL[], ClassLoader) constructor.
+    // Initialize URLClassLoader directly; HeapSnapshot restores any subclass-declared fields afterward.
+    private static ClassLoader newUrlLoader(Class<? extends URLClassLoader> type, URL[] urls, ClassLoader parent)
+            throws ReflectiveOperationException {
+        if (type == URLClassLoader.class) return new URLClassLoader(urls, parent);
+        var baseCtor = URLClassLoader.class.getDeclaredConstructor(URL[].class, ClassLoader.class);
+        var factoryClass = Class.forName("jdk.internal.reflect.ReflectionFactory");
+        var getFactory = factoryClass.getDeclaredMethod("getReflectionFactory");
+        getFactory.setAccessible(true);
+        var gen = factoryClass.getDeclaredMethod("generateConstructor", Class.class, Constructor.class);
+        gen.setAccessible(true);
+        var ctor = (Constructor<?>) gen.invoke(getFactory.invoke(null), type, baseCtor);
+        return (ClassLoader) ctor.newInstance(urls, parent);
     }
 
     // privateLookupIn loses MODULE across mod loaders. Hidden nestmates require full privilege.

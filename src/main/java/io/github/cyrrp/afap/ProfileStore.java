@@ -25,7 +25,7 @@ import static java.nio.file.StandardOpenOption.*;
 /** One writer per cache. A profile becomes visible only after publish succeeds. */
 public final class ProfileStore implements AutoCloseable {
     // Bump when snapshot layout or restore semantics change. Agent builds are not profile inputs.
-    static final String FORMAT_VERSION = "afap-v2";
+    static final String FORMAT_VERSION = "afap-v3";
     public enum Kind { TEXTURE, AUDIO, SCRIPTS }
     public record MediaRef(Kind kind, String hash) {}
     private record Slice(long offset, int length) {}
@@ -441,7 +441,8 @@ public final class ProfileStore implements AutoCloseable {
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(skip)) return FileVisitResult.SKIP_SUBTREE;
-                if (!dir.equals(root) && dir.getParent().getFileName().toString().equals("GraphicsLib")
+                if (!dir.equals(root)
+                        && dir.getParent().getFileName().toString().toLowerCase(Locale.ROOT).contains("graphicslib")
                         && dir.getFileName().toString().equals("cache")) return FileVisitResult.SKIP_SUBTREE;
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
                 children.add(scan(dir, depth - 1, skip));

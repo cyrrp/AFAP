@@ -6,6 +6,7 @@ import java.io.*;
 import java.lang.instrument.Instrumentation;
 import java.lang.ref.*;
 import java.lang.reflect.*;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.util.*;
@@ -20,7 +21,7 @@ import java.util.stream.IntStream;
  */
 public final class HeapSnapshot {
     private static final Unsafe U = Unsafe.getUnsafe();
-    private static final int MAGIC = 0x41464802;
+    private static final int MAGIC = 0x41464803;
     private static final int CHUNK = 4096;
     private static final int ARRAY = -1, HASH = -2, LINKED = -3, IDENTITY = -4, WEAK = -5, CONCURRENT = -6;
 
@@ -202,8 +203,12 @@ public final class HeapSnapshot {
     }
 
     private static Slot[] layout(Class<?> type) throws IOException {
+        return layout(type, null);
+    }
+
+    private static Slot[] layout(Class<?> type, Class<?> stop) throws IOException {
         List<Slot> fields = new ArrayList<>();
-        for (Class<?> owner = type; owner != null; owner = owner.getSuperclass()) {
+        for (Class<?> owner = type; owner != null && owner != stop; owner = owner.getSuperclass()) {
             for (Field field : owner.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers())) continue;
                 // The VM-wide bundle cache belongs to the new process. keySet is a LazyConstant.
@@ -225,16 +230,39 @@ public final class HeapSnapshot {
         final List<Object> graph = new ArrayList<>();
         final Map<Class<?>, Slot[]> layouts = new LinkedHashMap<>();
         final List<Integer> weak = new ArrayList<>();
+        final Map<Class<?>, Slot[]> loaderLayouts = new LinkedHashMap<>();
+        final List<Integer> customLoaders = new ArrayList<>();
+        final ByteArrayOutputStream loaderBytes = new ByteArrayOutputStream();
+        final DataOutputStream loaderValues = new DataOutputStream(loaderBytes);
         final ByteArrayOutputStream mapBytes = new ByteArrayOutputStream();
         final DataOutputStream maps = new DataOutputStream(mapBytes);
+        int scannedLoaders;
 
         final Set<Class<?>> frozen;
 
         Writer(LoaderRegistry registry, Set<Class<?>> frozen) {
             this.frozen = frozen;
             this.registry = registry;
+            this.scannedLoaders = registry.baseLoaderCount();
             graph.add(null);
             ids.put(null, 0);
+        }
+
+        private void drainLoaders() throws IOException {
+            while (scannedLoaders < registry.loaderCount()) {
+                int id = scannedLoaders++;
+                ClassLoader loader = registry.loader(id);
+                if (!(loader instanceof URLClassLoader) || loader.getClass() == URLClassLoader.class) continue;
+                Class<?> type = loader.getClass();
+                Slot[] slots = loaderLayouts.get(type);
+                if (slots == null) {
+                    slots = layout(type, URLClassLoader.class);
+                    if (slots.length == 0) continue;
+                    loaderLayouts.put(type, slots);
+                }
+                customLoaders.add(id);
+                for (var slot : slots) slot.write(loaderValues, loader, this);
+            }
         }
 
         int id(Object value) {
@@ -262,12 +290,17 @@ public final class HeapSnapshot {
             var bytes = new ByteArrayOutputStream();
             var allocations = new DataOutputStream(bytes);
             var offsets = new ArrayList<Integer>();
+            drainLoaders();
             for (int first = 1; first < graph.size(); first += CHUNK) {
                 offsets.add(bytes.size());
                 var body = new ByteArrayOutputStream();
                 var fields = new DataOutputStream(body);
-                for (int i = first; i < first + CHUNK && i < graph.size(); i++)
+                for (int i = first; i < first + CHUNK; i++) {
+                    if (i == graph.size()) drainLoaders();
+                    if (i == graph.size()) break;
                     writeObject(i, graph.get(i), allocations, fields);
+                }
+                drainLoaders();
                 offsets.add(bytes.size());
                 body.writeTo(bytes);
             }
@@ -278,11 +311,20 @@ public final class HeapSnapshot {
                 meta.writeInt(entry.getValue().length);
                 for (Slot slot : entry.getValue()) slot.describe(meta, registry);
             }
+            meta.writeInt(loaderLayouts.size());
+            for (var entry : loaderLayouts.entrySet()) {
+                meta.writeInt(registry.classId(entry.getKey()));
+                meta.writeInt(entry.getValue().length);
+                for (Slot slot : entry.getValue()) slot.describe(meta, registry);
+            }
+            meta.writeInt(customLoaders.size());
+            for (int id : customLoaders) meta.writeInt(id);
             meta.writeInt(graph.size() - 1);
             for (int offset : offsets) meta.writeInt(offset);
             for (int i : weak) writeEntries(i, (Map<?, ?>) graph.get(i), true);
             maps.writeInt(0);
             mapBytes.writeTo(footer);
+            loaderBytes.writeTo(footer);
             values.writeTo(footer);
             int start = bytes.size();
             footer.writeTo(bytes);
@@ -400,6 +442,20 @@ public final class HeapSnapshot {
                 for (var slot : slots) slot.validate(in, registry);
                 layouts.put(type, slots);
             }
+            var loaderLayouts = new IdentityHashMap<Class<?>, Slot[]>();
+            int loaderLayoutCount = in.readInt();
+            for (int i = 0; i < loaderLayoutCount; i++) {
+                Class<?> type = registry.resolveClass(in.readInt());
+                Slot[] slots = layout(type, URLClassLoader.class);
+                if (slots.length != in.readInt()) throw new IOException("Changed loader layout " + type);
+                for (var slot : slots) slot.validate(in, registry);
+                loaderLayouts.put(type, slots);
+            }
+            int customLoaderCount = in.readInt();
+            if (customLoaderCount < 0 || customLoaderCount > registry.loaderCount())
+                throw new IOException("Invalid custom loader count");
+            int[] customLoaders = new int[customLoaderCount];
+            for (int i = 0; i < customLoaderCount; i++) customLoaders[i] = in.readInt();
             int size = in.readInt();
             if (size < 0 || size > footer / 4) throw new IOException("Invalid graph size");
             graph = new Object[size + 1];
@@ -417,10 +473,26 @@ public final class HeapSnapshot {
             completions.forEach(Runnable::run);
             readMaps(in);
 
-            // Commit only after every root value, including the last one, has passed validation.
+            // Commit only after every loader field and root value has passed validation.
+            var loaderTargets = new ClassLoader[customLoaderCount];
+            var loaderSlots = new Slot[customLoaderCount][];
+            var loaderFieldValues = new Object[customLoaderCount][];
+            for (int i = 0; i < customLoaderCount; i++) {
+                ClassLoader loader = registry.loader(customLoaders[i]);
+                Slot[] slots = loaderLayouts.get(loader.getClass());
+                if (slots == null) throw new IOException("Missing loader layout " + loader.getClass());
+                loaderTargets[i] = loader;
+                loaderSlots[i] = slots;
+                loaderFieldValues[i] = new Object[slots.length];
+                for (int j = 0; j < slots.length; j++) loaderFieldValues[i][j] = slots[j].read(in, this);
+            }
             Object[] values = new Object[rootCount];
             for (int i = 0; i < rootCount; i++) values[i] = statics[i].read(in, this);
             exhausted(in);
+            for (int i = 0; i < customLoaderCount; i++) {
+                for (int j = 0; j < loaderSlots[i].length; j++)
+                    loaderSlots[i][j].set(loaderTargets[i], loaderFieldValues[i][j]);
+            }
             for (int i = 0; i < rootCount; i++) statics[i].set(statics[i].base, values[i]);
             U.fullFence();
         }

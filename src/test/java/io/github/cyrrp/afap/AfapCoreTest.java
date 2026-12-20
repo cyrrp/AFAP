@@ -39,6 +39,7 @@ public final class AfapCoreTest {
             luna(config);
             warm(config);
             loaders(config);
+            customUrlLoaders(config);
             futures();
             heap(config);
             System.out.println("PASS all AFAP core tests");
@@ -600,6 +601,58 @@ public final class AfapCoreTest {
                 state.pool.shutdown();
                 ((URLClassLoader) state.loader).close();
             }
+        }
+    }
+
+    private static URLClassLoader customLoaderRoot;
+
+    private static final class CustomBootstrapLoader extends URLClassLoader {
+        static int ctorCalls;
+        private final URLClassLoader asmLoader;
+        private final Map<String, String> cache;
+        private final int marker;
+
+        CustomBootstrapLoader() throws MalformedURLException {
+            super(new URL[]{Path.of(".").toUri().toURL()}, GAME);
+            ctorCalls++;
+            this.asmLoader = new URLClassLoader(new URL[0], ClassLoader.getPlatformClassLoader());
+            this.cache = new LinkedHashMap<>();
+            this.cache.put("a", "b");
+            this.marker = 42;
+        }
+    }
+
+    private static void customUrlLoaders(AfapConfig config) throws Exception {
+        CustomBootstrapLoader.ctorCalls = 0;
+        var original = new CustomBootstrapLoader();
+        customLoaderRoot = original;
+        Field[] roots = {root("customLoaderRoot")};
+        try (var store = new ProfileStore(config, "custom-loader")) {
+            HeapSnapshot.capture(store, new LoaderRegistry(GAME), roots);
+            store.publish();
+            customLoaderRoot = null;
+            int beforeRestore = CustomBootstrapLoader.ctorCalls;
+            var registry = LoaderRegistry.restore(store, GAME);
+            HeapSnapshot.restore(store, registry, roots);
+            assert CustomBootstrapLoader.ctorCalls == beforeRestore;
+            assert customLoaderRoot != null && customLoaderRoot != original;
+            assert customLoaderRoot.getClass() == CustomBootstrapLoader.class;
+            assert Arrays.equals(customLoaderRoot.getURLs(), original.getURLs());
+            assert customLoaderRoot.getParent() == GAME;
+            var restored = (CustomBootstrapLoader) customLoaderRoot;
+            assert restored.asmLoader != null && restored.asmLoader != original.asmLoader;
+            assert restored.asmLoader.getParent() == ClassLoader.getPlatformClassLoader();
+            assert restored.cache != null && restored.cache.equals(Map.of("a", "b"));
+            assert restored.marker == 42;
+            System.out.println("PASS custom URLClassLoader subclass without (URL[], ClassLoader) ctor and with fields");
+        } finally {
+            original.asmLoader.close();
+            original.close();
+            if (customLoaderRoot instanceof CustomBootstrapLoader restored) {
+                if (restored.asmLoader != null) restored.asmLoader.close();
+                restored.close();
+            }
+            customLoaderRoot = null;
         }
     }
 
