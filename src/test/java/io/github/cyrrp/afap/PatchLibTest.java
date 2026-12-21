@@ -13,7 +13,10 @@ import java.lang.instrument.Instrumentation;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.invoke.*;
 import java.security.ProtectionDomain;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.Opcodes;
 import java.lang.reflect.*;
 import java.net.URL;
@@ -92,6 +95,7 @@ public final class PatchLibTest {
         }
 
         boolean capture = mode.equals("capture");
+        boolean partial = Boolean.getBoolean("afap.test.partial");
         assert agent("mode") == (capture ? AfapAgent.Mode.CAPTURE : AfapAgent.Mode.RESTORE);
         var inst = (Instrumentation) agent("instrumentation");
         var store = (ProfileStore) agent("store");
@@ -107,7 +111,17 @@ public final class PatchLibTest {
                     mod.resolve("jars/PatchLib.jar").toUri().toURL(), mod.resolve("fixture.jar").toUri().toURL()}, SYSTEM)) {
                 var before = HeapSnapshot.initialized(inst);
                 var plugin = loader.loadClass("patchlib.PatchLibModPlugin");
-                plugin.getMethod("onApplicationLoad").invoke(plugin.getConstructor().newInstance());
+                var faults = new Faults();
+                if (partial) {
+                    checkOriginals(loader);
+                    inst.addTransformer(faults, true);
+                }
+                try {
+                    plugin.getMethod("onApplicationLoad").invoke(plugin.getConstructor().newInstance());
+                } finally {
+                    if (partial) inst.removeTransformer(faults);
+                }
+                if (partial) checkOriginals(loader);
                 checkLog(true);
                 assert SystemTarget.value() == 8;
                 assert !HeapSnapshot.initialized(inst).contains(plugin);
@@ -191,7 +205,14 @@ public final class PatchLibTest {
             assert count("live") > live;
             var spec = PatchSiteRegistry.getHandlers().stream().filter(s -> s.handlerClassName().equals(HANDLER))
                     .findFirst().orElseThrow();
-            assert PatchSiteRegistry.getSites(spec).size() == 2;
+            if (partial) {
+                checkOriginals(loader);
+                inst.retransformClasses(loader.loadClass(REJECTED), loader.loadClass(BAD_CONSTANT));
+                checkOriginals(loader);
+                PatchLibBridge.verify();
+                assert store.published();
+            }
+            assert PatchSiteRegistry.getSites(spec).size() == (partial ? 4 : 2) : PatchSiteRegistry.getSites(spec);
             assert PatchedClassRegistry.getPatches(KNOWN, "value").size() == 1;
             assert PatchedClassRegistry.getPatches(LATE, "value").size() == 1;
             PatchLib.togglePatch(handler);
@@ -199,7 +220,7 @@ public final class PatchLibTest {
             unrecordedFailure(store);
             if (mode.equals("collision")) {
                 try (var other = new URLClassLoader(new URL[]{mod.resolve("fixture.jar").toUri().toURL()}, SYSTEM)) {
-                    other.loadClass(KNOWN);
+                    other.loadClass(partial ? REJECTED : KNOWN);
                     throw new AssertionError("Reused sites across class loaders");
                 } catch (ClassFormatError expected) {
                     assert !store.published();
@@ -207,6 +228,35 @@ public final class PatchLibTest {
             }
         }
         System.out.println("PASS PatchLib " + mode + " on " + Runtime.version());
+    }
+
+    private static final String BAD_CONSTANT = "fixture.Fixture$BadConstant", REJECTED = "fixture.Fixture$Rejected";
+
+    private static void checkOriginals(ClassLoader loader) throws Exception {
+        assert value(loader.loadClass(BAD_CONSTANT)) == 11;
+        assert value(loader.loadClass(REJECTED)) == 12;
+    }
+
+    // Only perturb the first installation. Byte Buddy rejects a Janino-style constant,
+    // while the JVM rejects the second method after PatchLib has generated its patch.
+    private static final class Faults implements ClassFileTransformer {
+        @Override public byte[] transform(ClassLoader loader, String name, Class<?> type,
+                                          ProtectionDomain domain, byte[] input) {
+            if (type == null || !(type.getName().equals(BAD_CONSTANT) || type.getName().equals(REJECTED))) return null;
+            var node = new ClassNode();
+            new ClassReader(input).accept(node, 0);
+            if (type.getName().equals(BAD_CONSTANT)) {
+                node.fields.getFirst().value = 50;
+            } else {
+                var body = node.methods.stream().filter(m -> m.name.equals("value")).findFirst().orElseThrow().instructions;
+                body.clear();
+                body.add(new InsnNode(Opcodes.ACONST_NULL));
+                body.add(new InsnNode(Opcodes.IRETURN));
+            }
+            var writer = new ClassWriter(0);
+            node.accept(writer);
+            return writer.toByteArray();
+        }
     }
 
     private static void unrecordedFailure(ProfileStore store) throws Exception {
@@ -294,6 +344,9 @@ public final class PatchLibTest {
             child(agent, "corrupt", "PatchLib preflight failed");
             child(agent, "capture", "PASS PatchLib capture");
             child(agent, "collision", "PatchLib site collision between loaders");
+            child(agent, "capture", "PASS PatchLib capture", true);
+            child(agent, "restore", "PASS PatchLib restore", true);
+            child(agent, "collision", "PatchLib skipped host mismatch", true);
             Path info = mod.resolve("mod_info.json");
             String original = Files.readString(info);
             Files.writeString(info, original.replace("1.1.2", "1.1.3"));
@@ -314,9 +367,14 @@ public final class PatchLibTest {
     }
 
     private static void child(Path agent, String mode, String expected) throws Exception {
+        child(agent, mode, expected, false);
+    }
+
+    private static void child(Path agent, String mode, String expected, boolean partial) throws Exception {
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java.exe").toString(),
                 "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-ea",
                 "-Djava.io.tmpdir=" + game, "-Dafap.gameDir=" + game, "-Dafap.cacheDir=" + game.resolve("cache")));
+        if (partial) command.add("-Dafap.test.partial=true");
         if (mode.equals("orphan")) command.add("-javaagent:" + mod.resolve("jars/PatchLibAgent.jar"));
         command.addAll(List.of("-javaagent:" + agent, "-cp", System.getProperty("java.class.path"),
                 PatchLibTest.class.getName(), mode, agent.getParent().getParent().resolve("afap.log").toString()));
@@ -325,8 +383,15 @@ public final class PatchLibTest {
         String output = new String(child.getInputStream().readAllBytes());
         if (child.waitFor() != 0 || !output.contains(expected) || output.contains("WARNING:"))
             throw new AssertionError(mode + "\n" + output);
+        if (partial) {
+            assert output.contains("skippedClasses=2") : output;
+            if (mode.equals("capture")) {
+                assert output.contains("PatchLib skipped " + BAD_CONSTANT) && output.contains("incompatible default value") : output;
+                assert output.contains("PatchLib skipped " + REJECTED) && output.contains("VerifyError") : output;
+            }
+        }
         output.lines().filter(line -> line.startsWith("[AFAP] PatchLib handlers=")).forEach(System.out::println);
-        System.out.println("PASS PatchLib " + mode);
+        System.out.println("PASS PatchLib " + mode + (partial ? " with skipped patches" : ""));
     }
 
     private static int value(Class<?> type) throws Exception {

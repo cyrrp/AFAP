@@ -56,6 +56,7 @@ public final class PatchLibBridge {
     private final boolean replay;
     private final Map<String, Entry> entries = new ConcurrentHashMap<>();
     private final Set<String> failedClasses = ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<Attempt> attempt = new ThreadLocal<>();
     private final AtomicInteger recordingCalls = new AtomicInteger();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicInteger hits = new AtomicInteger(), live = new AtomicInteger(), retransformed = new AtomicInteger();
@@ -268,7 +269,8 @@ public final class PatchLibBridge {
     private void report(PatchLibPlan p) {
         AfapAgent.log("PatchLib handlers=" + p.handlers().size() + " advice=" + p.advice().size()
                 + " redirects=" + p.redirects().size() + " classes=" + p.code().size() + " replayHits=" + hits
-                + " liveTransforms=" + live + " retransformed=" + retransformed + " failedTransforms=" + failedClasses.size());
+                + " liveTransforms=" + live + " retransformed=" + retransformed + " failedTransforms=" + failedClasses.size()
+                + " skippedClasses=" + p.code().stream().filter(Code::skipped).count());
     }
 
     private void check() throws IOException {
@@ -296,7 +298,14 @@ public final class PatchLibBridge {
 
     private void transformFailed(String name, ClassLoader loader, Throwable cause) {
         String internal = name.replace('.', '/');
-        if (replay && !entries.containsKey(internal)) {
+        if (!replay) {
+            var call = attempt.get();
+            if (call != null && call.loader == loader && call.name.equals(internal)
+                    && (cause instanceof RuntimeException || cause instanceof LinkageError)) {
+                call.error = cause;
+                return;
+            }
+        } else if (!entries.containsKey(internal)) {
             if (failedClasses.add(internal))
                 AfapAgent.log("PatchLib skipped unrecorded class " + name + " loader=" + loader + " " + cause);
             return;
@@ -305,13 +314,26 @@ public final class PatchLibBridge {
     }
 
     private void fail(String name, ClassLoader loader, Throwable cause) {
-        failedClasses.add(name.replace('.', '/'));
         var error = new IllegalStateException("PatchLib failed " + name + " loader=" + loader, cause);
+        if (failedClasses.add(name.replace('.', '/')))
+            AfapAgent.log(error + " " + cause + " failedTransforms=" + failedClasses.size());
         if (!failure.compareAndSet(null, error)) return;
-        AfapAgent.log(error + " " + cause + " failedTransforms=" + failedClasses.size());
         if (ready) {
             try { store.quarantine(fingerprint, error.toString()); }
             catch (IOException e) { AfapAgent.log("PatchLib quarantine failed " + e); }
+        }
+    }
+
+    // Byte Buddy reports the cause to its listener and then throws a wrapper.
+    // Only tolerate a reported failure from the very same transformer invocation.
+    private static final class Attempt {
+        final String name;
+        final ClassLoader loader;
+        Throwable error;
+
+        Attempt(String name, ClassLoader loader) {
+            this.name = name;
+            this.loader = loader;
         }
     }
 
@@ -320,6 +342,13 @@ public final class PatchLibBridge {
         final String source;
         final byte[] hash, bytes;
         volatile boolean applied;
+        boolean initialRetransform; // Only the install-time batch listener can reject this proposal.
+
+        boolean skipped() { return hash.length == 0 && bytes.length == 0; }
+
+        static Entry skipped(ClassLoader loader, String source) {
+            return new Entry(loader, source, new byte[0], new byte[0]);
+        }
 
         Entry(ClassLoader loader, String source, byte[] hash, byte[] bytes) {
             this.loader = loader;
@@ -340,12 +369,38 @@ public final class PatchLibBridge {
             return original.transform(module, loader, name, type, domain, input);
         if (!replay) {
             recordingCalls.incrementAndGet();
+            var previous = attempt.get();
+            var call = new Attempt(name, loader);
+            attempt.set(call);
             try {
-                byte[] output = original.transform(module, loader, name, type, domain, input);
+                byte[] output;
+                try {
+                    output = original.transform(module, loader, name, type, domain, input);
+                } catch (IllegalStateException e) {
+                    if (call.error == null || e.getCause() != call.error) throw e;
+                    output = null; // Same no-op as the JVM's handling of a throwing transformer.
+                }
+                if (call.error != null) {
+                    if (output != null) throw new IllegalStateException("Output despite PatchLib error", call.error);
+                    var item = Entry.skipped(loader, Entry.location(domain));
+                    var old = entries.putIfAbsent(name, item);
+                    if (old == null) {
+                        live.incrementAndGet();
+                        AfapAgent.log("PatchLib skipped " + name.replace('/', '.') + " loader=" + loader + " " + call.error);
+                    } else if (!old.skipped() || old.loader != loader || !old.source.equals(item.source)) {
+                        fail(name, loader, call.error);
+                    }
+                    return null;
+                }
                 if (output != null && recording) {
+                    if (output.length == 0) throw new IllegalStateException("Empty PatchLib transformation");
                     var item = new Entry(loader, Entry.location(domain), ProfileStore.sha256().digest(input), output.clone());
+                    item.initialRetransform = type != null && !installed;
                     var old = entries.put(name, item);
-                    if (old != null && old.loader != loader) fail(name, loader, new IOException("Ambiguous PatchLib class"));
+                    if (old != null) {
+                        if (old.loader != loader || old.skipped()) fail(name, loader, new IOException("Ambiguous PatchLib class"));
+                        item.initialRetransform &= old.initialRetransform;
+                    }
                     live.incrementAndGet();
                 } else if (output == null && entries.containsKey(name)) {
                     fail(name, loader, new IOException("PatchLib transformation lost on retransformation"));
@@ -355,11 +410,18 @@ public final class PatchLibBridge {
                 fail(name, loader, failure);
                 throw failure;
             } finally {
+                if (previous == null) attempt.remove();
+                else attempt.set(previous);
                 recordingCalls.decrementAndGet();
             }
         }
         var known = entries.get(name);
         try {
+            if (known != null && known.skipped()) {
+                if (known.loader != loader || !known.source.equals(Entry.location(domain)))
+                    throw new IOException("PatchLib skipped host mismatch");
+                return null;
+            }
             if (known != null && known.loader == loader && known.source.equals(Entry.location(domain))
                     && Arrays.equals(known.hash, ProfileStore.sha256().digest(input))) {
                 hits.incrementAndGet();
@@ -411,7 +473,18 @@ public final class PatchLibBridge {
             var b = active;
             if (b == null) return;
             failures.forEach((batch, error) -> {
-                if (batch.size() == 1) b.fail(batch.getFirst().getName(), batch.getFirst().getClassLoader(), error);
+                // Failed batches are retried in halves. Only a singleton is a final rejection.
+                if (batch.size() != 1) return;
+                Class<?> type = batch.getFirst();
+                String name = type.getName().replace('.', '/');
+                Entry entry = b.entries.get(name);
+                if (error instanceof VerifyError && entry != null && entry.initialRetransform
+                        && entry.loader == type.getClassLoader()
+                        && b.entries.replace(name, entry, Entry.skipped(entry.loader, entry.source))) {
+                    AfapAgent.log("PatchLib skipped " + type.getName() + " loader=" + entry.loader + " " + error);
+                    return;
+                }
+                b.fail(name, type.getClassLoader(), error);
             });
         }
 
@@ -515,6 +588,11 @@ public final class PatchLibBridge {
                     String name = type.getName();
                     var entry = b.entries.get(name.replace('.', '/'));
                     if (entry != null && entry.loader == type.getClassLoader()) {
+                        if (entry.skipped()) {
+                            if (!entry.source.equals(Entry.location(type.getProtectionDomain())))
+                                throw new IOException("PatchLib skipped host mismatch " + name);
+                            continue;
+                        }
                         if (entry.applied) continue;
                         if (!b.inst.isModifiableClass(type)) throw new UnmodifiableClassException(name);
                     } else {

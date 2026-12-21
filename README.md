@@ -41,6 +41,8 @@ If a cached snapshot ever fails to load, AFAP automatically discards it and fall
 
 Check `mods\AFAP\afap.log` after launch to see whether AFAP ran `CAPTURE`, `RESTORE`, or fell back to `PASS_THROUGH` (and why).
 
+With PatchLib 1.1.2, AFAP records classes that PatchLib left unpatched during startup. Look for `PatchLib skipped` and `skippedClasses` in `afap.log`. Those patches stay inactive on restore. Check `starsector.log` for the underlying mod errors. A failed replay of a previously applied patch still invalidates the snapshot.
+
 ## Settings
 
 Edit `mods\AFAP\afap.properties` while the game is closed:

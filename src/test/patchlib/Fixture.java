@@ -16,6 +16,15 @@ public final class Fixture {
         public int value() { return initial; }
     }
 
+    public static class BadConstant implements Target {
+        public final float size = 50f;
+        public int value() { return 11; }
+    }
+
+    public static class Rejected implements Target {
+        public int value() { return 12; }
+    }
+
     public static class Late implements Target {
         public int value() { return 50; }
     }

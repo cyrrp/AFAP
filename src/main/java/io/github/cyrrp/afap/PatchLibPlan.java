@@ -25,7 +25,11 @@ record PatchLibPlan(int modLoader, List<Handler> handlers, List<State> states, L
             return MethodHandleDesc.of(kind, ClassDesc.ofDescriptor(owner), name, descriptor);
         }
     }
-    record Code(String name, int loader, String source, byte[] inputHash, byte[] output) {}
+    // Two empty arrays reserve a host and its site IDs without installing any bytecode.
+    // Previously published v9 plans contain only nonempty outputs.
+    record Code(String name, int loader, String source, byte[] inputHash, byte[] output) {
+        boolean skipped() { return inputHash.length == 0 && output.length == 0; }
+    }
 
     static String[] member(String key) {
         return key.split(" - ", 2)[0].split(":", 3);
@@ -44,8 +48,10 @@ record PatchLibPlan(int modLoader, List<Handler> handlers, List<State> states, L
         }
         var names = new HashSet<String>();
         for (var c : code) {
-            if (!names.add(c.name) || c.loader <= 0 || c.inputHash.length != 32
-                    || !new ClassReader(c.output).getClassName().equals(c.name))
+            if (c.name.isEmpty() || !names.add(c.name) || c.loader <= 0)
+                throw new IOException("Invalid PatchLib host " + c.name);
+            if (c.skipped()) continue;
+            if (c.inputHash.length != 32 || c.output.length == 0 || !new ClassReader(c.output).getClassName().equals(c.name))
                 throw new IOException("Invalid PatchLib bytecode for " + c.name);
         }
         var keys = new HashSet<String>();
