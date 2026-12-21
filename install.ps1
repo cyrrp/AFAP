@@ -15,6 +15,7 @@ $legacyDepth = '-Djdk.xml.maxElementDepth=256'
 # Round-trip every original byte, including BOM, comments and non-ASCII paths.
 $encoding = [Text.Encoding]::GetEncoding(28591)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fffffff'
+$maxBackups = 3
 $files = 'starsector-core\fr.vmparams','vmparams','Miko_Simple.txt','starsector-core\vmparams','starsector-core\Miko_Simple.txt'
 if ($Target) {
     $Target = $Target.Replace('/', '\')
@@ -102,7 +103,7 @@ foreach ($relative in $files) {
     $new = Edit-AfapOptions $old $path $Uninstall.IsPresent
     if ($new -ceq $old) { continue }
     $action = if ($Uninstall) { 'uninstall' } else { 'install' }
-    $changes += [pscustomobject]@{ Path=$path; Text=$new; Backup="$path.afap-$action-$stamp" }
+    $changes += [pscustomobject]@{ Path=$path; Text=$new; Backup="$path.afap-$action-$stamp"; Action=$action }
 }
 if ($changes.Count -eq 0) {
     if ($Uninstall) { Write-Host 'AFAP is not installed in any compatible launch file.' }
@@ -110,15 +111,34 @@ if ($changes.Count -eq 0) {
     else { Write-Host 'AFAP is already installed.' }
     exit 0
 }
+function Prune-AfapBackups([string]$path, [string]$action, [int]$keep) {
+    $backups = @(Get-ChildItem -LiteralPath (Split-Path $path) -Filter "$([IO.Path]::GetFileName($path)).afap-$action-*" |
+        Sort-Object Name -Descending)
+    if ($backups.Count -le 1) { return }
+    $seenHashes = [System.Collections.Generic.HashSet[string]]::new()
+    $kept = 0
+    foreach ($file in $backups) {
+        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        if ($kept -lt $keep -and $seenHashes.Add($hash)) {
+            $kept++
+        } else {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 $edited = @()
+$created = @()
 try {
     foreach ($change in $changes) {
         [IO.File]::Copy($change.Path, $change.Backup)
+        $created += $change.Backup
         [IO.File]::WriteAllBytes($change.Path, $encoding.GetBytes($change.Text))
         $edited += $change
         Write-Host "Updated $($change.Path)"
     }
 } catch {
     foreach ($change in $edited) { [IO.File]::Copy($change.Backup, $change.Path, $true) }
+    foreach ($backup in $created) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
     throw
 }
+foreach ($change in $edited) { Prune-AfapBackups $change.Path $change.Action $maxBackups }

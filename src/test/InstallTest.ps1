@@ -102,7 +102,28 @@ try {
         & $install $root -Target Miko_Simple.txt
         if ([IO.File]::ReadAllText($miko) -cne $case.next) { throw "Broken XML upgrade from $($case.old)" }
     }
-    Write-Host 'PASS player installer, agent order, idempotency, XML upgrade and rollback'
+    # Verify backup deduplication and retention cap across repeated install/uninstall cycles.
+    $prune = "$root\Miko_Simple.txt"
+    Get-ChildItem -LiteralPath $root -Filter 'Miko_Simple.txt.afap-*' | Remove-Item -Force
+    $baseMiko = "$config`r`n$fr`r`n$pp"
+    [IO.File]::WriteAllText($prune, $baseMiko)
+    for ($i = 0; $i -lt 5; $i++) {
+        & $install $root -Target Miko_Simple.txt
+        & $uninstall $root -Target Miko_Simple.txt
+    }
+    if (@(Get-ChildItem -LiteralPath $root -Filter 'Miko_Simple.txt.afap-install-*').Count -ne 1 -or
+        @(Get-ChildItem -LiteralPath $root -Filter 'Miko_Simple.txt.afap-uninstall-*').Count -ne 1) {
+        throw 'Duplicate backups were not deduplicated'
+    }
+    for ($i = 1; $i -le 6; $i++) {
+        [IO.File]::WriteAllText($prune, "$config`r`n-Xmx${i}g`r`n$fr`r`n$pp")
+        & $install $root -Target Miko_Simple.txt
+    }
+    $installBackups = @(Get-ChildItem -LiteralPath $root -Filter 'Miko_Simple.txt.afap-install-*' | Sort-Object Name -Descending)
+    if ($installBackups.Count -ne 3 -or ![IO.File]::ReadAllText($installBackups[0].FullName).Contains('-Xmx6g')) {
+        throw "Backup retention cap failed (count=$($installBackups.Count))"
+    }
+    Write-Host 'PASS player installer, agent order, idempotency, XML upgrade, backup pruning and rollback'
 } finally {
     $target = (Resolve-Path $root).Path
     if ((Split-Path $target) -ne $env:TEMP -or $target -ne $root) { throw "Unexpected test path $target" }
