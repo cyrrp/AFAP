@@ -25,6 +25,7 @@ import java.io.*;
 import java.lang.instrument.*;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.ref.Reference;
 import java.lang.reflect.Field;
 import java.nio.file.*;
@@ -140,14 +141,31 @@ public final class PatchLibBridge {
         }
     }
 
-    static void checkObject(Object value) throws IOException {
+    private static boolean internal(String name) {
+        return name.startsWith("patchlib.") && (name.startsWith("patchlib.agent.")
+                || name.startsWith("patchlib.bytebuddy.") || name.equals("patchlib.api.PatchLibImpl")
+                || name.startsWith("patchlib.api.PatchLibImpl$") || name.startsWith("patchlib.api.store."));
+    }
+
+    static void checkHandleOwner(Class<?> owner) throws IOException {
+        while (owner.isArray()) owner = owner.componentType();
+        if (internal(owner.getName()))
+            throw new IOException("Handle targets PatchLib runtime " + owner.getName());
+    }
+
+    // Return the checked symbolic description so the writer never cracks a handle twice.
+    static SemanticCodecs.Handle checkObject(Object value) throws IOException {
         String name = value.getClass().getName();
         if (value instanceof Instrumentation || value instanceof ClassFileTransformer
-                || value instanceof MethodHandle || value instanceof MethodHandles.Lookup
-                || name.startsWith("patchlib.") && (name.startsWith("patchlib.agent.")
-                || name.startsWith("patchlib.bytebuddy.") || name.equals("patchlib.api.PatchLibImpl")
-                || name.startsWith("patchlib.api.store.")))
+                || value instanceof MethodHandles.Lookup || internal(name))
             throw new IOException("Process-local object reached from heap " + name);
+        try {
+            if (value instanceof MethodHandle mh) return SemanticCodecs.direct(mh);
+            if (value instanceof VarHandle vh) return SemanticCodecs.variable(vh);
+        } catch (IOException | ReflectiveOperationException | RuntimeException e) {
+            throw new IOException("Unsupported heap handle " + name + ": " + e.getMessage(), e);
+        }
+        return null;
     }
 
     // PatchInstaller still builds its real matchers and transformer. Intercept exactly the point

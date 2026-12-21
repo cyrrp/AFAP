@@ -10,7 +10,7 @@ public final class Fixture {
     public interface Target {}
 
     public static class Known implements Target {
-        public static Object state, logger;
+        public static Object state, logger, handles;
         public static Class<?> proxy;
         private static int initial = 40;
         public int value() { return initial; }

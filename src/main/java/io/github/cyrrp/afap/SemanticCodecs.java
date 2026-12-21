@@ -6,6 +6,7 @@ import java.awt.color.ColorSpace;
 import java.awt.image.ComponentColorModel;
 import java.io.*;
 import java.lang.foreign.MemorySegment;
+import java.lang.invoke.*;
 import java.lang.ref.*;
 import java.lang.reflect.*;
 import java.nio.*;
@@ -17,6 +18,11 @@ import java.util.function.ToIntFunction;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
 
+import static java.lang.constant.ConstantDescs.BSM_VARHANDLE_ARRAY;
+import static java.lang.constant.ConstantDescs.BSM_VARHANDLE_FIELD;
+import static java.lang.constant.ConstantDescs.BSM_VARHANDLE_STATIC_FIELD;
+import static java.lang.invoke.MethodHandleInfo.*;
+
 /** Values that require a constructor, canonical identity or a process-local resource. */
 final class SemanticCodecs {
     private static final int STRING = -10, CLASS = -11, ENUM = -12, FIELD = -13, METHOD = -14,
@@ -24,7 +30,8 @@ final class SemanticCodecs {
             COLOR = -20, BUFFER = -21, THREAD = -22, POOL = -23, FUTURE = -24, LAZY = -25,
             SINGLETON = -26, BOOLEAN = -27, LOGGER = -28, PATTERN = -29,
             WEAK_REF = -30, SOFT_REF = -31, PHANTOM_REF = -32, QUEUE = -33, JUL_LOGGER = -34,
-            CONSTRUCTOR = -35, ROOT_LOGGER = -36, LOG_MANAGER = -37;
+            CONSTRUCTOR = -35, ROOT_LOGGER = -36, LOG_MANAGER = -37,
+            METHOD_TYPE = -38, DIRECT_HANDLE = -39, VAR_HANDLE = -40;
     private static final Unsafe U = Unsafe.getUnsafe();
 
     private static final long QUEUE_OFFSET = U.objectFieldOffset(Reference.class, "queue");
@@ -61,6 +68,10 @@ final class SemanticCodecs {
             case Class<?> type -> {
                 out.writeInt(CLASS);
                 out.writeInt(registry.classId(type));
+            }
+            case MethodType type -> {
+                out.writeInt(METHOD_TYPE);
+                writeType(out, registry, type);
             }
             case Enum<?> e -> {
                 out.writeInt(ENUM);
@@ -182,13 +193,134 @@ final class SemanticCodecs {
         return true;
     }
 
+    private static void writeType(DataOutputStream out, LoaderRegistry registry, MethodType type) throws IOException {
+        out.writeInt(registry.classId(type.returnType()));
+        out.writeInt(type.parameterCount());
+        for (Class<?> param : type.parameterList()) out.writeInt(registry.classId(param));
+    }
+
+    private static MethodType readType(DataInputStream in, LoaderRegistry registry) throws IOException {
+        return MethodType.methodType(registry.resolveClass(in.readInt()), readParameters(in, registry));
+    }
+
+    sealed interface Handle {
+        void write(DataOutputStream out, LoaderRegistry registry) throws IOException;
+    }
+
+    static Handle direct(MethodHandle mh) throws IOException, ReflectiveOperationException {
+        var info = LoaderRegistry.trustedLookup().revealDirect(mh);
+        Class<?> owner = info.getDeclaringClass();
+        int kind = info.getReferenceKind();
+        // The nominal descriptor omits the receiver, which may be narrower than the owner.
+        Class<?> receiver = switch (kind) {
+            case REF_getStatic, REF_putStatic, REF_invokeStatic, REF_newInvokeSpecial -> owner;
+            default -> mh.type().parameterType(0);
+        };
+        PatchLibBridge.checkHandleOwner(owner);
+        PatchLibBridge.checkHandleOwner(receiver);
+        return new Direct(kind, owner, receiver, info.getName(), info.getMethodType(), mh.isVarargsCollector());
+    }
+
+    private record Direct(int kind, Class<?> owner, Class<?> receiver, String name, MethodType type,
+                          boolean varargs) implements Handle {
+        public void write(DataOutputStream out, LoaderRegistry registry) throws IOException {
+            out.writeInt(DIRECT_HANDLE);
+            out.writeByte(kind);
+            out.writeInt(registry.classId(owner));
+            out.writeInt(registry.classId(receiver));
+            out.writeUTF(name);
+            writeType(out, registry, type);
+            out.writeBoolean(varargs);
+        }
+
+        MethodHandle restore() throws ReflectiveOperationException, IOException {
+            PatchLibBridge.checkHandleOwner(owner);
+            PatchLibBridge.checkHandleOwner(receiver);
+            // A super call needs private access as the original special caller.
+            var lookup = LoaderRegistry.trustedLookup().in(kind == REF_invokeSpecial ? receiver : owner);
+            MethodHandle mh = switch (kind) {
+                case REF_getField -> lookup.findGetter(receiver, name, type.returnType());
+                case REF_putField -> lookup.findSetter(receiver, name, type.parameterType(0));
+                case REF_getStatic -> lookup.findStaticGetter(owner, name, type.returnType());
+                case REF_putStatic -> lookup.findStaticSetter(owner, name, type.parameterType(0));
+                case REF_invokeVirtual, REF_invokeInterface -> lookup.findVirtual(receiver, name, type);
+                case REF_invokeStatic -> lookup.findStatic(owner, name, type);
+                case REF_invokeSpecial -> lookup.findSpecial(owner, name, type, receiver);
+                case REF_newInvokeSpecial -> lookup.findConstructor(owner, type);
+                default -> throw new IOException("Unknown method handle kind " + kind);
+            };
+            if (!varargs) mh = mh.asFixedArity();
+            else if (!mh.isVarargsCollector()) mh = mh.asVarargsCollector(mh.type().lastParameterType());
+            if (!equals(direct(mh))) throw new IOException("Changed method handle " + this);
+            return mh;
+        }
+    }
+
+    private static final int INSTANCE = 1, STATIC = 2, ARRAY = 3;
+
+    static Handle variable(VarHandle vh) throws IOException, ReflectiveOperationException {
+        var desc = vh.describeConstable().orElseThrow(() -> new IOException("No symbolic VarHandle descriptor"));
+        var coords = vh.coordinateTypes();
+        int kind;
+        Class<?> owner;
+        if (desc.bootstrapMethod().equals(BSM_VARHANDLE_FIELD) && coords.size() == 1) {
+            kind = INSTANCE;
+            owner = coords.getFirst();
+        } else if (desc.bootstrapMethod().equals(BSM_VARHANDLE_STATIC_FIELD) && coords.isEmpty()) {
+            kind = STATIC;
+            // ClassDesc contains no loader. JDK 27/28 keep the actual class on the handle
+            // (at different superclass depths). Never guess a mod loader from a binary name.
+            var lookup = LoaderRegistry.trustedLookup();
+            VarHandle field = vh;
+            if (vh.getClass().getName().equals("java.lang.invoke.LazyInitializingVarHandle")) {
+                // Inspect the target without accessing the static field or running its <clinit>.
+                field = (VarHandle) lookup.unreflectVarHandle(vh.getClass().getDeclaredField("target")).get(vh);
+            }
+            owner = (Class<?>) lookup.findVarHandle(field.getClass(), "declaringClass", Class.class).get(field);
+        } else if (desc.bootstrapMethod().equals(BSM_VARHANDLE_ARRAY) && coords.size() == 2) {
+            kind = ARRAY;
+            owner = coords.getFirst();
+        } else throw new IOException("Unsupported VarHandle " + desc);
+        PatchLibBridge.checkHandleOwner(owner);
+        if (!owner.describeConstable().orElseThrow().equals(desc.bootstrapArgsList().getFirst())
+                || !vh.varType().describeConstable().orElseThrow().equals(desc.varType()))
+            throw new IOException("Mismatched VarHandle " + desc);
+        return new Variable(kind, owner, desc.constantName(), vh.varType(), vh.hasInvokeExactBehavior());
+    }
+
+    private record Variable(int kind, Class<?> owner, String name, Class<?> type, boolean exact) implements Handle {
+        public void write(DataOutputStream out, LoaderRegistry registry) throws IOException {
+            out.writeInt(VAR_HANDLE);
+            out.writeByte(kind);
+            out.writeInt(registry.classId(owner));
+            out.writeUTF(name);
+            out.writeInt(registry.classId(type));
+            out.writeBoolean(exact);
+        }
+
+        VarHandle restore() throws IOException, ReflectiveOperationException {
+            PatchLibBridge.checkHandleOwner(owner);
+            VarHandle vh = switch (kind) {
+                case INSTANCE -> LoaderRegistry.trustedLookup().in(owner).findVarHandle(owner, name, type);
+                case STATIC -> LoaderRegistry.trustedLookup().in(owner).findStaticVarHandle(owner, name, type);
+                case ARRAY -> MethodHandles.arrayElementVarHandle(owner);
+                default -> throw new IOException("Unknown VarHandle kind " + kind);
+            };
+            if (exact) vh = vh.withInvokeExactBehavior();
+            if (!equals(variable(vh))) throw new IOException("Changed VarHandle " + this);
+            return vh;
+        }
+    }
+
     private static void writeParameters(DataOutputStream out, LoaderRegistry registry, Executable method) throws IOException {
         out.writeInt(method.getParameterCount());
         for (Class<?> param : method.getParameterTypes()) out.writeInt(registry.classId(param));
     }
 
     private static Class<?>[] readParameters(DataInputStream in, LoaderRegistry registry) throws IOException {
-        Class<?>[] params = new Class<?>[in.readInt()];
+        int count = in.readInt();
+        if (count < 0 || count > 255) throw new IOException("Invalid parameter count " + count);
+        Class<?>[] params = new Class<?>[count];
         for (int i = 0; i < params.length; i++) params[i] = registry.resolveClass(in.readInt());
         return params;
     }
@@ -240,6 +372,11 @@ final class SemanticCodecs {
             }
             case BOOLEAN -> in.readBoolean();
             case CLASS -> registry.resolveClass(in.readInt());
+            case METHOD_TYPE -> readType(in, registry);
+            case DIRECT_HANDLE -> new Direct(in.readUnsignedByte(), registry.resolveClass(in.readInt()),
+                    registry.resolveClass(in.readInt()), in.readUTF(), readType(in, registry), in.readBoolean()).restore();
+            case VAR_HANDLE -> new Variable(in.readUnsignedByte(), registry.resolveClass(in.readInt()),
+                    in.readUTF(), registry.resolveClass(in.readInt()), in.readBoolean()).restore();
             case ENUM -> {
                 var type = registry.resolveClass(in.readInt());
                 String name = in.readUTF();

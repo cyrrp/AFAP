@@ -111,7 +111,8 @@ public final class HeapSnapshot {
         store.writeBlob("frozen", String.join("\n", names).getBytes(StandardCharsets.UTF_8));
         // There is no null/omit encoding. Any unsupported reachable object aborts publication.
         AfapAgent.log("heap objects=" + (writer.graph.size() - 1) + " roots=" + roots.size()
-                + " frozen=" + frozen.size() + " reinit=" + reinit + " keep=" + kept + " omit=0");
+                + " frozen=" + frozen.size() + " reinit=" + reinit + " keep=" + kept + " omit=0"
+                + " methodHandles=" + writer.methodHandles + " varHandles=" + writer.varHandles);
     }
 
     static Set<String> frozen(ProfileStore store) throws IOException {
@@ -251,7 +252,7 @@ public final class HeapSnapshot {
         final DataOutputStream loaderValues = new DataOutputStream(loaderBytes);
         final ByteArrayOutputStream mapBytes = new ByteArrayOutputStream();
         final DataOutputStream maps = new DataOutputStream(mapBytes);
-        int scannedLoaders;
+        int scannedLoaders, methodHandles, varHandles;
 
         final Set<Class<?>> frozen;
 
@@ -354,8 +355,12 @@ public final class HeapSnapshot {
         private void writeObject(int index, Object value, DataOutputStream out, DataOutputStream fields)
                 throws IOException, ReflectiveOperationException {
             Class<?> type = value.getClass();
-            PatchLibBridge.checkObject(value);
-            if (type.isArray()) {
+            var handle = PatchLibBridge.checkObject(value);
+            if (handle != null) {
+                handle.write(out, registry);
+                if (value instanceof java.lang.invoke.MethodHandle) methodHandles++;
+                else varHandles++;
+            } else if (type.isArray()) {
                 out.writeInt(ARRAY);
                 out.writeInt(registry.classId(type));
                 out.writeInt(Array.getLength(value));

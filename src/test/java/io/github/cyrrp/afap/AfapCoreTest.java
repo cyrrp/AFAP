@@ -59,6 +59,7 @@ public final class AfapCoreTest {
             futures();
             shaders();
             lazyTextures(config);
+            handles(config);
             heap(config);
             System.out.println("PASS all AFAP core tests");
         } finally {
@@ -786,6 +787,95 @@ public final class AfapCoreTest {
             assert source.textureManager.loadersCache.isEmpty();
         }
         System.out.println("PASS deferred texture callbacks and parameters with fresh FR workers");
+    }
+
+    private interface Counter {
+        int count();
+    }
+
+    private static class HandleTarget implements Counter {
+        private int n;
+        private static String text;
+
+        private HandleTarget(int n) { this.n = n; }
+        public int count() { return n; }
+        private static int sum(int... values) { return Arrays.stream(values).sum(); }
+    }
+
+    private static final class Derived extends HandleTarget {
+        Derived() { super(5); }
+        @Override public int count() { return -1; }
+    }
+
+    private static Map<String, Object> cachedHandles;
+
+    private static void handles(AfapConfig config) throws Throwable {
+        var target = HandleTarget.class;
+        var lookup = MethodHandles.lookup().in(target);
+        var count = MethodType.methodType(int.class);
+        var sum = lookup.findStatic(target, "sum", MethodType.methodType(int.class, int[].class));
+        MethodHandle[] refs = {
+                lookup.findGetter(target, "n", int.class),
+                lookup.findStaticGetter(target, "text", String.class),
+                lookup.findSetter(target, "n", int.class),
+                lookup.findStaticSetter(target, "text", String.class),
+                lookup.findVirtual(target, "count", count),
+                sum,
+                lookup.findSpecial(target, "count", count, target),
+                lookup.findConstructor(target, MethodType.methodType(void.class, int.class)),
+                lookup.findVirtual(Counter.class, "count", count),
+                sum.asFixedArity(),
+                lookup.in(Derived.class).findSpecial(target, "count", count, Derived.class),
+                lookup.unreflectGetter(target.getDeclaredField("n"))
+        };
+        assert refs[0].getClass().getName().equals("java.lang.invoke.DirectMethodHandle$Accessor");
+        assert refs[1].getClass().getName().endsWith("$StaticAccessor");
+        var signature = MethodType.methodType(String[].class, target, long.class, int[][].class);
+        cachedHandles = new HashMap<>();
+        cachedHandles.put("refs", refs);
+        cachedHandles.put("alias", refs[0]);
+        cachedHandles.put("type", signature);
+        cachedHandles.put("instance", lookup.findVarHandle(target, "n", int.class).withInvokeExactBehavior());
+        cachedHandles.put("static", lookup.findStaticVarHandle(target, "text", String.class));
+        cachedHandles.put("array", MethodHandles.arrayElementVarHandle(String[].class));
+        Field root = root("cachedHandles");
+        try (var store = new ProfileStore(config, "handles")) {
+            HeapSnapshot.capture(store, new LoaderRegistry(GAME), root);
+            store.publish();
+            cachedHandles = null;
+            HeapSnapshot.restore(store, LoaderRegistry.restore(store, GAME), root);
+        }
+        var h = (MethodHandle[]) cachedHandles.get("refs");
+        assert h != refs && cachedHandles.get("alias") == h[0];
+        assert cachedHandles.get("type") == signature;
+        for (int i = 0; i < 9; i++) {
+            assert lookup.revealDirect(h[i]).getReferenceKind() == i + 1;
+            assert h[i].type().equals(refs[i].type());
+        }
+        var obj = (HandleTarget) h[7].invokeExact(7);
+        assert (int) h[0].invokeExact(obj) == 7;
+        h[2].invokeExact(obj, 42);
+        assert (int) h[11].invokeExact(obj) == 42;
+        h[3].invokeExact("set");
+        assert ((String) h[1].invokeExact()).equals("set");
+        HandleTarget sub = new Derived();
+        assert (int) h[4].invokeExact(sub) == -1;
+        assert (int) h[6].invokeExact(sub) == 5;
+        assert (int) h[10].invokeExact((Derived) sub) == 5;
+        assert (int) h[8].invokeExact((Counter) obj) == 42;
+        assert h[5].isVarargsCollector() && (int) h[5].invoke(2, 3) == 5;
+        assert !h[9].isVarargsCollector() && (int) h[9].invokeExact(new int[]{3, 4}) == 7;
+        var instance = (VarHandle) cachedHandles.get("instance");
+        assert instance.hasInvokeExactBehavior() && instance.compareAndSet(obj, 42, 43) && obj.n == 43;
+        var stat = (VarHandle) cachedHandles.get("static");
+        stat.setVolatile("changed");
+        assert !stat.hasInvokeExactBehavior() && HandleTarget.text.equals("changed");
+        var element = (VarHandle) cachedHandles.get("array");
+        String[] array = {"before"};
+        element.set(array, 0, "after");
+        assert element.get(array, 0).equals("after") && array[0].equals("after");
+        cachedHandles = null;
+        System.out.println("PASS heap private Accessor, all 9 direct kinds, special dispatch, varargs/fixed, MethodType and VarHandles");
     }
 
     private static void heap(AfapConfig config) throws Exception {

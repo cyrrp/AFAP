@@ -11,6 +11,7 @@ import patchlib.api.query.ClassQuery;
 import java.io.IOException;
 import java.lang.instrument.Instrumentation;
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.invoke.*;
 import java.security.ProtectionDomain;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
@@ -119,6 +120,10 @@ public final class PatchLibTest {
                 assert value(loader.loadClass(KNOWN)) == 40;
                 reject(store, inst);
                 reject(store, field(AgentMain.class, null, "classScanner"));
+                rejectHandles(store);
+                var lookup = LoaderRegistry.trustedLookup().in(known);
+                known.getField("handles").set(null, List.of(lookup.findStaticGetter(known, "initial", int.class),
+                        lookup.findStaticVarHandle(known, "initial", int.class)));
                 WarmCapture.finish();
                 hooks.removeTemporary(inst);
                 Object owner = new Object();
@@ -156,6 +161,14 @@ public final class PatchLibTest {
             Class<?> proxy = (Class<?>) known.getField("proxy").get(null);
             assert Proxy.isProxyClass(proxy) && Runnable.class.isAssignableFrom(proxy) && proxy.getClassLoader() == SYSTEM;
             assert known.getField("logger").get(null) == org.apache.log4j.Logger.getRootLogger();
+            var handles = (List<?>) known.getField("handles").get(null);
+            var getter = (MethodHandle) handles.getFirst();
+            assert LoaderRegistry.trustedLookup().revealDirect(getter).getDeclaringClass() == known;
+            var variable = (VarHandle) handles.getLast();
+            assert (int) variable.get() == 40;
+            variable.set(41);
+            assert value(known) == 41;
+            variable.set(40);
             assert SystemTarget.value() == 8;
             assert count("hits") == 7 : count("hits"); // Six PatchLib targets and a preloaded system class
             assert count("live") == 1 : count("live"); // Known has a frozen <clinit>
@@ -318,6 +331,21 @@ public final class PatchLibTest {
 
     private static int value(Class<?> type) throws Exception {
         return (int) type.getMethod("value").invoke(type.getConstructor().newInstance());
+    }
+
+    private static void rejectHandles(ProfileStore store) throws Exception {
+        var lookup = LoaderRegistry.trustedLookup();
+        var length = lookup.findVirtual(String.class, "length", MethodType.methodType(int.class));
+        reject(store, length.bindTo("bound"));
+        reject(store, length.asType(MethodType.methodType(int.class, Object.class)));
+        reject(store, MethodHandles.filterArguments(length, 0, MethodHandles.identity(String.class)));
+        reject(store, MethodHandles.lookup());
+        reject(store, MethodHandles.byteArrayViewVarHandle(int[].class, java.nio.ByteOrder.nativeOrder()));
+        reject(store, lookup.findStatic(AgentMain.class, "releaseScanData", MethodType.methodType(void.class)));
+        reject(store, lookup.findStaticVarHandle(AgentMain.class, "instrumentation", Instrumentation.class));
+        reject(store, lookup.findVarHandle(patchlib.api.PatchLibImpl.class, "scanner", patchlib.agent.scan.ClassScanner.class));
+        reject(store, MethodHandles.arrayElementVarHandle(AgentMain[].class));
+        System.out.println("PASS rejected bound/adapted handles, Lookup, byte view and PatchLib runtime handles");
     }
 
     private static void reject(ProfileStore store, Object object) throws Exception {
