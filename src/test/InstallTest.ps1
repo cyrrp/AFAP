@@ -25,6 +25,15 @@ try {
     }
     if (Get-ChildItem $root -Recurse -Filter '*.afap-*') { throw 'Edited files before verifying JAR' }
     New-Item -ItemType File -Force "$root\mods\AFAP\agent\AFAPAgent.jar" | Out-Null
+    $nested = "$root\mods\AFAP\AFAP"
+    $lossy = "$root\mods\AFAP-$([char]0x0416)"
+    foreach ($bad in $nested,$lossy) {
+        New-Item -ItemType File -Force "$bad\agent\AFAPAgent.jar" | Out-Null
+        try { & $install $root -ModDir $bad; throw 'Unsafe mod directory accepted' }
+        catch { if ($_.Exception.Message -notmatch 'Extract AFAP directly|losing characters') { throw } }
+        Remove-Item -LiteralPath "$bad\agent\AFAPAgent.jar"
+    }
+    if (Get-ChildItem $root -Recurse -Filter '*.afap-*') { throw 'Edited files with invalid folder' }
     & $install $root
     & $install $root
     if ([IO.File]::ReadAllText("$core\vmparams") -cne $vanilla -or (Get-ChildItem "$core\vmparams.afap-*")) {
@@ -64,6 +73,33 @@ try {
     }
     & $uninstall $root -ModDir "$root\mods\(OPTIMIZATION) AFAP"
     if ([IO.File]::ReadAllText("$core\fr.vmparams") -cne $original["$core\fr.vmparams"]) { throw 'Tagged folder uninstall failed' }
+
+    # Modpack v6.6 has an older AFAP in a renamed folder and a Java 25 jre alongside Mikohime.
+    [IO.File]::WriteAllText("$root\mods\(OPTIMIZATION) AFAP\mod_info.json", '{"version":"0.2.1"}')
+    [IO.Directory]::CreateDirectory("$root\jre") | Out-Null
+    [IO.File]::WriteAllText("$root\jre\release", 'JAVA_VERSION="25.0.5.1"')
+    & $install $root -ModDir "$root\mods\(OPTIMIZATION) AFAP"
+    $warnings = (& $install $root 3>&1) -join ' '
+    if (!$warnings.Contains('(OPTIMIZATION) AFAP (v0.2.1)') -or !$warnings.Contains('Java 25')) {
+        throw "Missing duplicate or Java warning: $warnings"
+    }
+    $backups = @(Get-ChildItem $root -Recurse -Filter '*.afap-install-*').FullName
+    & $install $root
+    if (Compare-Object $backups @(Get-ChildItem $root -Recurse -Filter '*.afap-install-*').FullName) {
+        throw 'Reinstall created a backup'
+    }
+    foreach ($path in $original.Keys) {
+        $text = [IO.File]::ReadAllText($path)
+        if (!$text.Contains('-javaagent:../mods/AFAP/agent/AFAPAgent.jar') -or ($text -split 'AFAPAgent.jar').Length -ne 2) {
+            throw "Old copy still active in $path"
+        }
+    }
+    & $uninstall $root
+    foreach ($path in $original.Keys) {
+        if ([IO.File]::ReadAllText($path) -cne $original[$path]) { throw "Migration rollback changed $path" }
+    }
+    if (![IO.File]::Exists("$tagged\AFAPAgent.jar")) { throw 'Old copy deleted' }
+    Remove-Item -LiteralPath "$tagged\AFAPAgent.jar","$root\jre\release"
     $locked = [IO.File]::Open("$root\vmparams", 'Open', 'Read', 'Read')
     try {
         $failed = $false
@@ -90,7 +126,15 @@ try {
     $legacy = '-Djdk.xml.maxElementDepth=256'
     $zero = '-Djdk.xml.maxElementDepth=0'
     $chain = "$fr $afap $pp"
+    $stale = '"-javaagent:../mods/(OPTIMIZATION) AFAP/agent/AFAPAgent.jar"'
+    $option = '-javaagent:"C:\Old Mods\AFAPAgent.jar"="custom options"'
+    $comment = "# $stale"
     foreach ($case in @(
+        @{ old="$fr $stale $legacy $pp"; next="$fr $afap $zero $pp" },
+        @{ old="$config $fr $stale $afap $pp $comment"; next="$config $chain $comment" },
+        @{ old="$config $fr $afap $option $pp"; next="$config $fr `"$afap=custom options`" $pp" },
+        @{ old="$stale $config $fr $pp"; next="$config $chain" },
+        @{ old="$fr $legacy $pp $option -Xmx4g"; next="$fr `"$afap=custom options`" $zero $pp -Xmx4g" },
         @{ old="$fr $afap $legacy $pp"; next="$fr $afap $zero $pp" },
         @{ old="$config $fr $afap $legacy $pp"; next="$config $chain" },
         @{ old="`"$legacy`"`r`n$chain`r`n$config"; next="$chain`r`n$config" },
@@ -100,8 +144,17 @@ try {
         [IO.File]::WriteAllText($miko, $case.old)
         & $install $root -Target Miko_Simple.txt
         & $install $root -Target Miko_Simple.txt
-        if ([IO.File]::ReadAllText($miko) -cne $case.next) { throw "Broken XML upgrade from $($case.old)" }
+        if ([IO.File]::ReadAllText($miko) -cne $case.next) { throw "Broken upgrade from $($case.old)" }
     }
+    $conflict = "$config $fr $option $afap=other $pp $comment"
+    [IO.File]::WriteAllText($miko, $conflict)
+    try { & $install $root; throw 'Conflicting options accepted' }
+    catch { if ($_.Exception.Message -notlike '*Conflicting AFAP options*') { throw } }
+    if ([IO.File]::ReadAllText($miko) -cne $conflict -or [IO.File]::ReadAllText("$core\fr.vmparams") -cne $original["$core\fr.vmparams"]) {
+        throw 'Partial migration after conflicting options'
+    }
+    & $uninstall $root -Target Miko_Simple.txt
+    if ([IO.File]::ReadAllText($miko) -cne "$config $fr $pp $comment") { throw 'Duplicate uninstall failed' }
     # Verify backup deduplication and retention cap across repeated install/uninstall cycles.
     $prune = "$root\Miko_Simple.txt"
     Get-ChildItem -LiteralPath $root -Filter 'Miko_Simple.txt.afap-*' | Remove-Item -Force
@@ -123,7 +176,13 @@ try {
     if ($installBackups.Count -ne 3 -or ![IO.File]::ReadAllText($installBackups[0].FullName).Contains('-Xmx6g')) {
         throw "Backup retention cap failed (count=$($installBackups.Count))"
     }
-    Write-Host 'PASS player installer, agent order, idempotency, XML upgrade, backup pruning and rollback'
+    Remove-Item -LiteralPath "$core\fr.vmparams"
+    foreach ($path in "$root\vmparams","$root\Miko_Simple.txt","$core\Miko_Simple.txt") {
+        [IO.File]::WriteAllText($path,$vanilla)
+    }
+    try { & $install $root; throw 'Reported success with no compatible launcher' }
+    catch { if ($_.Exception.Message -notlike '*No compatible Faster Rendering*') { throw } }
+    Write-Host 'PASS player installer, copy migration, Java warning, agent order, idempotency, XML upgrade, backup pruning and rollback'
 } finally {
     $target = (Resolve-Path $root).Path
     if ((Split-Path $target) -ne $env:TEMP -or $target -ne $root) { throw "Unexpected test path $target" }

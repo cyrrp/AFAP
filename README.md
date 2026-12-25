@@ -13,8 +13,14 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 ## Installation
 
 1. Close Starsector and extract AFAP to `Starsector\mods\AFAP`. (You do not need to enable it in the mod launcher)
-2. Double-click `AFAP.bat` inside `mods\AFAP` and choose **1. Install AFAP**. This backs up and updates `fr.vmparams` / `Miko_Simple.txt` with the AFAP agent. Run the installer again when upgrading from 0.1.x. It removes AFAP's old XML depth limit of 256 for large saves. Mikohime keeps its own XML configuration. Other launchers use unlimited depth unless a custom limit is set.
-3. Launch Starsector the way you normally do (for example via `fr.exe`, `fr.bat`, or `Miko_Rouge.bat`). You do **not** need to launch through `AFAP.bat`.
+2. Double-click `AFAP.bat` in the folder you just extracted and choose **1. Install or repair AFAP**. Check the selected folder and version. The installer backs up and updates `fr.vmparams` and compatible Mikohime launch files.
+3. Use a launcher with Java 27 or 28. **On Modpack v6.6 use `Miko_Rouge.bat`**. Its bundled `fr.bat` uses Java 25, which cannot load AFAP. The installer warns about older runtimes and leaves Java unchanged.
+
+**Already have AFAP in a modpack?** Run option 1 from the new copy even if you previously installed from a renamed folder such as `(OPTIMIZATION) AFAP`. It switches stale paths and merges duplicate AFAP entries. If two entries specify conflicting options, the installer stops before writing any files. Keep the entry with the options you want and retry.
+
+Move unused copies outside `mods` after switching. **Do not run Uninstall from an old copy** as that can disconnect the new one. The installer leaves each folder's settings and cache in place. Check `afap.log` in the selected folder.
+
+When upgrading from 0.1.x, option 1 also removes AFAP's old XML depth limit of 256 for large saves. Mikohime keeps its own XML configuration. Other launchers use unlimited depth unless a custom limit is set.
 
 The first launch loads normally. AFAP finishes saving the cache in the background while you use the menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
 

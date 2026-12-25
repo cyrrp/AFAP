@@ -16,14 +16,14 @@ echo ================================================================
 echo                              AFAP
 echo ================================================================
 echo.
-echo  1. Install AFAP
-echo     Adds AFAP to fr.vmparams / Miko_Simple.txt (with backup).
+echo  1. Install or repair AFAP
+echo     Use this copy of AFAP. Back up and repair launch files.
 echo.
 echo  2. Uninstall AFAP
-echo     Removes AFAP from your launch configuration.
+echo     Remove all AFAP entries from compatible launch files.
 echo.
 echo  3. Launch Starsector (Mikohime or Faster Rendering)
-echo     Normally you can just launch via fr.exe or Miko_Rouge.bat.
+echo     Use Java 27 or 28. Modpack v6.6 users can run Miko_Rouge.bat.
 echo.
 echo  0. Exit
 echo.

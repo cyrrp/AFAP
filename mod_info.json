@@ -2,7 +2,7 @@
   "id": "afap",
   "name": "AFAP",
   "author": "cyrrp",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "gameVersion": "0.98.5a-RC10",
   "description": "As Fast As Possible startup. A Windows x64 startup cache for Starsector with Faster Rendering and StarsectorPrepatcher."
 }
