@@ -22,6 +22,8 @@ Move unused copies outside `mods` after switching. **Do not run Uninstall from a
 
 When upgrading from 0.1.x, option 1 also removes AFAP's old XML depth limit of 256 for large saves. Mikohime keeps its own XML configuration. Other launchers use unlimited depth unless a custom limit is set.
 
+On Modpack v6.6 with VRAM Optimizer enabled, run `DDSCreator.exe` from the optimizer's `bin` folder and choose **Process Mods** before starting the game. An empty `mods\DDSCache` folder does not provide textures for deferred loading.
+
 The first launch loads normally. AFAP finishes saving the cache in the background while you use the menu. If you later update Faster Rendering or re-run the Mikohime Java configurator (which overwrites `fr.vmparams` / `Miko_Simple.txt`), run `AFAP.bat install` again.
 
 **3. Launch Starsector** (`AFAP.bat launch`) prints the JVM and configuration it uses. When `Miko_Rouge.bat` is present, it uses that launcher's Java path and `Miko_Simple.txt`. Otherwise it uses the game's `jre` and `starsector-core\fr.vmparams`, looking for another Java 27+ installation if the bundled runtime is missing or too old.
@@ -41,13 +43,21 @@ The first launch loads normally. AFAP finishes saving the cache in the backgroun
 
 Changes to enabled mods, their files, JVM flags or Java version trigger a rebuild. AFAP reuses unchanged textures and sounds, expensive PNG and OGG decodes, and compiled scripts when compatible.
 
+With GraphicsLib enabled, upgrading to 0.4.0 rebuilds the snapshot once. Keep your existing normal maps. During capture, AFAP can read newly generated maps that Faster Rendering hasn't indexed yet. Creating the GraphicsLib cache or StarsectorPrepatcher's `cache/bindings.cache` won't trigger another rebuild.
+
 LunaSettings changes apply on the next launch without a rebuild unless the affected mod's settings were read during startup. Starsector's own launcher and gameplay preferences reload every time.
 
 If a cached snapshot ever fails to load, AFAP automatically discards it and falls back to a normal startup. If an error happens mid-restore and the game closes, just start Starsector once more (`AFAP.bat` retries automatically) and AFAP will rebuild a fresh cache.
 
 Check `mods\AFAP\afap.log` after launch to see whether AFAP ran `CAPTURE`, `RESTORE`, or fell back to `PASS_THROUGH` (and why).
 
-With PatchLib 1.1.2, AFAP records classes that PatchLib left unpatched during startup. Look for `PatchLib skipped` and `skippedClasses` in `afap.log`. Those patches stay inactive on restore. Check `starsector.log` for the underlying mod errors. A failed replay of a previously applied patch still invalidates the snapshot.
+A successful first launch logs `published`. Check for `RESTORE` and `restored` on the next launch. If the cache keeps rebuilding, save a copy of `afap.log` after each run. Each launch replaces the previous log.
+
+With PatchLib 1.1.2, AFAP records classes that PatchLib left unpatched and handlers it could not bind during startup. Look for `PatchLib skipped`, `skippedClasses` and `skippedHandlers` in the capture log. Those patches stay inactive on restore. Check `starsector.log` for the underlying mod errors. A failed replay of a previously applied patch still invalidates the snapshot.
+
+## Memory during capture
+
+AFAP writes new textures and audio to disk in batches of up to 128 MiB. A single larger item gets its own batch. New optional PNG and OGG decode entries share a 256 MiB budget. These limits apply to queued data only. Large textures, compression, the game and other mods still require additional memory.
 
 ## Settings
 

@@ -54,6 +54,8 @@ public final class PatchLibBridge {
     private final Instrumentation inst;
     private final ProfileStore store;
     private final boolean replay;
+    private final Set<Object> unresolved = Collections.newSetFromMap(new IdentityHashMap<>());
+    private int skippedHandlers;
     private final Map<String, Entry> entries = new ConcurrentHashMap<>();
     private final Set<String> failedClasses = ConcurrentHashMap.newKeySet();
     private final ThreadLocal<Attempt> attempt = new ThreadLocal<>();
@@ -191,6 +193,22 @@ public final class PatchLibBridge {
                 m.instructions.insert(check);
                 changes++;
             }
+            // In the pinned 1.1.2 installer only non-static handlers and the three handled
+            // lookup failures return null. An exception caught by createInstallationData's
+            // outer catch(Throwable) must NOT be treated as an ordinary missing handler.
+            if (name.equals(INSTALLER) && m.name.equals("createMethodHandle") && !bridge.replay) {
+                int returns = 0;
+                for (var insn : m.instructions.toArray()) {
+                    if (insn.getOpcode() != ACONST_NULL) continue;
+                    var skip = new InsnList();
+                    skip.add(new VarInsnNode(ALOAD, 1));
+                    skip.add(new MethodInsnNode(INVOKESTATIC, ADAPTER, "unresolved", "(Ljava/lang/Object;)V", false));
+                    m.instructions.insertBefore(insn, skip);
+                    returns++;
+                }
+                if (returns != 4) throw new IOException("Unexpected PatchLib handler lookup");
+                changes++;
+            }
             if (!m.name.equals("install") && !(name.equals(INDEX) && m.name.equals("<init>"))) continue;
             for (var insn : m.instructions.toArray()) {
                 if (!(insn instanceof MethodInsnNode call)) continue;
@@ -217,7 +235,8 @@ public final class PatchLibBridge {
                 }
             }
         }
-        if (changes != (name.equals(INSTALLER) ? 2 : 1)) throw new IOException("Incompatible PatchLib ABI " + name);
+        int expected = name.equals(INSTALLER) ? (bridge.replay ? 2 : 3) : 1;
+        if (changes != expected) throw new IOException("Incompatible PatchLib ABI " + name);
         var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         node.accept(writer);
         return writer.toByteArray();
@@ -270,12 +289,18 @@ public final class PatchLibBridge {
         AfapAgent.log("PatchLib handlers=" + p.handlers().size() + " advice=" + p.advice().size()
                 + " redirects=" + p.redirects().size() + " classes=" + p.code().size() + " replayHits=" + hits
                 + " liveTransforms=" + live + " retransformed=" + retransformed + " failedTransforms=" + failedClasses.size()
+                + (replay ? "" : " skippedHandlers=" + skippedHandlers)
                 + " skippedClasses=" + p.code().stream().filter(Code::skipped).count());
     }
 
     private void check() throws IOException {
         if (failure.get() != null) throw new IOException("PatchLib transformation failed", failure.get());
         if (!installed || modLoader == null) throw new IOException("PatchLib installer was not observed");
+    }
+
+    static void checkCapture() throws IOException {
+        var b = active;
+        if (b != null) b.check();
     }
 
     static void verify() throws IOException {
@@ -342,7 +367,7 @@ public final class PatchLibBridge {
         final String source;
         final byte[] hash, bytes;
         volatile boolean applied;
-        boolean initialRetransform; // Only the install-time batch listener can reject this proposal.
+        Class<?> proposal; // Only the initial installation can reject this exact loaded class.
 
         boolean skipped() { return hash.length == 0 && bytes.length == 0; }
 
@@ -383,23 +408,26 @@ public final class PatchLibBridge {
                 if (call.error != null) {
                     if (output != null) throw new IllegalStateException("Output despite PatchLib error", call.error);
                     var item = Entry.skipped(loader, Entry.location(domain));
+                    if (!installed) item.proposal = type;
                     var old = entries.putIfAbsent(name, item);
                     if (old == null) {
                         live.incrementAndGet();
                         AfapAgent.log("PatchLib skipped " + name.replace('/', '.') + " loader=" + loader + " " + call.error);
                     } else if (!old.skipped() || old.loader != loader || !old.source.equals(item.source)) {
                         fail(name, loader, call.error);
+                    } else if (old.proposal != item.proposal) {
+                        old.proposal = null;
                     }
                     return null;
                 }
                 if (output != null && recording) {
                     if (output.length == 0) throw new IllegalStateException("Empty PatchLib transformation");
                     var item = new Entry(loader, Entry.location(domain), ProfileStore.sha256().digest(input), output.clone());
-                    item.initialRetransform = type != null && !installed;
+                    if (!installed) item.proposal = type;
                     var old = entries.put(name, item);
                     if (old != null) {
                         if (old.loader != loader || old.skipped()) fail(name, loader, new IOException("Ambiguous PatchLib class"));
-                        item.initialRetransform &= old.initialRetransform;
+                        if (old.proposal != item.proposal) item.proposal = null;
                     }
                     live.incrementAndGet();
                 } else if (output == null && entries.containsKey(name)) {
@@ -478,8 +506,14 @@ public final class PatchLibBridge {
                 Class<?> type = batch.getFirst();
                 String name = type.getName().replace('.', '/');
                 Entry entry = b.entries.get(name);
-                if (error instanceof VerifyError && entry != null && entry.initialRetransform
-                        && entry.loader == type.getClassLoader()
+                // Byte Buddy and the JVM can both report the same rejection. A missing
+                // class alone is ambiguous (it can also mean the class name changed).
+                boolean rejected = error instanceof VerifyError || error instanceof ClassFormatError
+                        || (error instanceof NoClassDefFoundError && entry != null && entry.skipped())
+                        || (error instanceof UnsupportedOperationException && b.inst.isRetransformClassesSupported());
+                if (rejected && !b.replay && b.recording && !b.installed
+                        && entry != null && entry.proposal == type && entry.loader == type.getClassLoader()
+                        && entry.source.equals(Entry.location(type.getProtectionDomain()))
                         && b.entries.replace(name, entry, Entry.skipped(entry.loader, entry.source))) {
                     AfapAgent.log("PatchLib skipped " + type.getName() + " loader=" + entry.loader + " " + error);
                     return;
@@ -500,14 +534,31 @@ public final class PatchLibBridge {
             else matches(index).addAll(b.plan.subtypes());
         }
 
+        public static void unresolved(Object spec) {
+            var b = active;
+            if (b != null && !b.unresolved.add(spec))
+                b.fail("duplicate unresolved handler", SYSTEM, new IOException("Duplicate PatchLib spec"));
+        }
+
         public static void bound(List<InstallationData> data, SubtypeIndex index, ClassLoader loader,
                                  List<PatchHandlerSpec> specs, DiscoveryData source) throws ReflectiveOperationException {
             var b = active;
             if (b == null) return;
-            if (bound != null || data.size() != specs.size() || PatchSiteRegistry.getHandlers().size() != data.size()) {
+            var retained = data.stream().map(InstallationData::spec).toList();
+            var absent = Collections.newSetFromMap(new IdentityHashMap<PatchHandlerSpec, Boolean>());
+            absent.addAll(specs);
+            boolean unique = absent.size() == specs.size();
+            for (var spec : retained) if (!absent.remove(spec)) unique = false;
+            if (bound != null || !unique || !retained.equals(PatchSiteRegistry.getHandlers())
+                    || !absent.equals(b.unresolved) || (b.replay && !absent.isEmpty())) {
                 b.fail("handler binding", loader, new IOException("Expected " + specs.size() + " handlers, got " + data.size()));
                 return;
             }
+            b.skippedHandlers = absent.size();
+            for (var omit : absent)
+                AfapAgent.log("PatchLib skipped unresolved handler " + omit.handlerClassName() + "."
+                        + omit.handlerMethodName() + " mod=" + omit.sourceMod().getId());
+            b.unresolved.clear();
             b.modLoader = loader;
             bound = data;
             discovery = source;
@@ -541,7 +592,10 @@ public final class PatchLibBridge {
                 b.installed = true;
                 return transformer;
             }
-            if (bound == null) throw new IOException("Missing PatchLib handler hook");
+            if (bound == null) {
+                if (b.failure.get() != null) throw new IOException("PatchLib handler binding failed", b.failure.get());
+                throw new IOException("Missing PatchLib handler hook");
+            }
             var original = (ResettableClassFileTransformer) builder.makeRaw();
             inst.addTransformer(new Recorder(original), true);
             b.installed = true;

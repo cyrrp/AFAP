@@ -422,14 +422,12 @@ public final class GpuSnapshot {
             glGetTexImage(target, level, format, type, pixels);
         }
         check("readback");
-        byte[] bytes = new byte[pixels.remaining()];
-        pixels.get(bytes);
         out.writeInt(width);
         out.writeInt(height);
         out.writeInt(internal);
         out.writeInt(format);
         out.writeInt(type);
-        out.writeUTF(store.putMedia(TEXTURE, bytes).hash());
+        out.writeUTF(store.putMedia(TEXTURE, pixels).hash());
     }
 
     private static void loadTextures(DataInputStream in) throws IOException {

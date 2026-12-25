@@ -42,10 +42,8 @@ public final class AudioSnapshot {
         alBufferData(id, format, pcm, rate);
         if (!recording) return;
         try {
-            byte[] data = new byte[pcm.remaining()];
-            pcm.duplicate().get(data);
-            var ref = store.putMedia(AUDIO, data);
-            samples.put(id, new Sample(format, rate, data.length, ref.hash()));
+            var ref = store.putMedia(AUDIO, pcm);
+            samples.put(id, new Sample(format, rate, pcm.remaining(), ref.hash()));
         } catch (IOException e) {
             failure = e;
             recording = false;

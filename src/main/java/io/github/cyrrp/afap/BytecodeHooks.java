@@ -31,12 +31,13 @@ final class BytecodeHooks implements ClassFileTransformer {
             "glUniform2f", "glUniform3f", "glUniform4f");
 
     private static final String FR = "com/genir/renderer/overrides/loading/";
+    private static final String FAST_LOADER = FR + "FileLoaderFast";
     private static final String TEXTURE = "com/fs/graphics/TextureLoader";
     private static final String SETTINGS = "com/fs/starfarer/settings/StarfarerSettings$1";
     private static final String UTILS = "com/fs/starfarer/loading/LoadingUtils";
     private static final String JANINO = FR + "MultiThreadedJaninoClassLoader";
     private static final String LUNA = LunaTracker.LOADER.replace('.', '/');
-    private static final Set<String> TEMPORARY = Set.of(TEXTURE, SOUND, SETTINGS, UTILS, JANINO,
+    private static final Set<String> TEMPORARY = Set.of(FAST_LOADER, TEXTURE, SOUND, SETTINGS, UTILS, JANINO,
             JANINO + "$JavaSourceCompiler", LUNA);
     private Temporary temporary;
     private final boolean capture;
@@ -209,6 +210,11 @@ final class BytecodeHooks implements ClassFileTransformer {
                         return code;
                     });
                 }
+                if (name.equals(FAST_LOADER) && method.name.equals("loadInputStream")
+                        && method.desc.equals("(Ljava/lang/String;Ljava/lang/String;Z)Ljava/io/InputStream;")
+                        && (method.access & ACC_STATIC) == 0) {
+                    normalMapLookup(method);
+                }
                 if (name.equals(TEXTURE) && method.name.equals("loadTextureData")
                         && method.desc.equals("(Ljava/lang/String;Ljava/lang/String;)L" + FR + "textures/TextureData;"))
                     texture(method);
@@ -233,6 +239,33 @@ final class BytecodeHooks implements ClassFileTransformer {
             var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
             return writer.toByteArray();
+        }
+    }
+
+    // A missing file throws inside the plural lookup, before FR filters by mod.
+    private static void normalMapLookup(MethodNode method) {
+        var body = method.instructions;
+        for (var insn : body) {
+            if (!(insn instanceof MethodInsnNode lookup) || !lookup.owner.equals(FAST_LOADER)
+                    || !lookup.name.equals("loadInputStreams")
+                    || !lookup.desc.equals("(Ljava/lang/String;)Ljava/util/List;")) continue;
+            var start = new LabelNode();
+            var end = new LabelNode();
+            var handler = new LabelNode();
+            body.insertBefore(lookup, start);
+            body.insert(lookup, end);
+            String exception = "java/lang/RuntimeException";
+            method.tryCatchBlocks.add(new TryCatchBlockNode(start, end, handler, exception));
+            body.add(handler);
+            body.add(new FrameNode(F_NEW, 4, new Object[]{FAST_LOADER, "java/lang/String", "java/lang/String", INTEGER},
+                    1, new Object[]{exception}));
+            body.add(new VarInsnNode(ALOAD, 1));
+            body.add(new VarInsnNode(ALOAD, 2));
+            body.add(new VarInsnNode(ILOAD, 3));
+            body.add(call("WarmCapture", "generatedNormal",
+                    "(Ljava/lang/Throwable;Ljava/lang/String;Ljava/lang/String;Z)Ljava/io/InputStream;"));
+            body.add(new InsnNode(ARETURN));
+            return;
         }
     }
 

@@ -37,12 +37,15 @@ public final class AfapCoreTest {
         try {
             var config = fixture(dir);
             if (args.length == 1 && args[0].equals("limited")) {
+                limitedMedia(config);
                 limitedCapture(config);
                 return;
             }
             malformedJars(config);
             ddsCache(config);
             profiles(config);
+            mediaBatches(config);
+            generatedCaches(fixture(Files.createDirectory(dir.resolve("generated"))));
             streamedHeap(config);
             abortedCapture(config);
             var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -270,6 +273,149 @@ public final class AfapCoreTest {
         System.out.println("PASS Zstd, shared packs, writer lock, atomic publish and quarantine");
     }
 
+    private static void generatedCaches(AfapConfig config) throws Throwable {
+        Path mods = config.gameDir().resolve("mods");
+        Path prepatcher = Files.createDirectory(mods.resolve("Renamed prepatcher"));
+        Path shaders = Files.createDirectory(mods.resolve("Renamed shaders"));
+        Files.writeString(prepatcher.resolve("mod_info.json"), "{\"id\":\"starsector_prepatcher\"}");
+        Files.writeString(shaders.resolve("mod_info.json"), "{\"id\":\"shaderLib\"}");
+        Files.writeString(mods.resolve("enabled_mods.json"),
+                "{\"enabledMods\":[\"demo\",\"starsector_prepatcher\",\"shaderLib\"]}");
+        var profile = ProfileStore.profile(config, FLAGS);
+        Path bindings = Files.createDirectory(prepatcher.resolve("cache")).resolve("bindings.cache");
+        assert profile.equals(ProfileStore.profile(config, FLAGS));
+        Files.writeString(bindings, "cold");
+        Path normal = Files.createDirectory(profile.normals()).resolve("ship_normal.png");
+        Files.write(normal, new byte[]{42});
+        assert profile.equals(ProfileStore.profile(config, FLAGS));
+        Files.writeString(bindings, "rewritten");
+        Files.write(normal, new byte[]{43, 44});
+        assert profile.equals(ProfileStore.profile(config, FLAGS));
+        Files.writeString(bindings.resolveSibling("other.bin"), "asset");
+        var other = ProfileStore.profile(config, FLAGS);
+        assert !profile.equals(other);
+        Files.delete(bindings);
+        assert other.equals(ProfileStore.profile(config, FLAGS));
+        Files.writeString(prepatcher.resolve("prepatcher.properties"), "patch.enabled=false");
+        assert !other.equals(ProfileStore.profile(config, FLAGS));
+
+        try (var store = new ProfileStore(config, "generated")) {
+            WarmCapture.start(store, config, profile.normals());
+            String path = "cache/ship_normal.png";
+            var loader = new com.genir.renderer.overrides.loading.FileLoaderFast();
+            try (var input = loader.loadInputStream(path, null, false)) {
+                assert Arrays.equals(input.readAllBytes(), new byte[]{43, 44});
+            }
+            Files.write(profile.normals().resolve("indexed_normal.png"), new byte[]{2});
+            try (var input = loader.loadInputStream("cache/indexed_normal.png", null, false)) {
+                assert input.read() == 1;
+            }
+            expectMiss(path, "another-mod", false);
+            expectMiss(path, null, true);
+            expectMiss("cache/../cache/ship_normal.png", null, false);
+            expectMiss("cache/missing_normal.png", null, false);
+            var busy = new RuntimeException("busy");
+            try {
+                WarmCapture.generatedNormal(busy, path, null, false);
+                throw new AssertionError("Masked unrelated error");
+            } catch (RuntimeException e) { assert e == busy; }
+            WarmCapture.finish();
+            expectMiss(path, null, false);
+        }
+        System.out.println("PASS generated caches, normal lookups and mod filters");
+    }
+
+    private static RuntimeException missingResource(String path) {
+        return new RuntimeException("Resource [" + path + "] not found in game and mod resources.");
+    }
+
+    private static void expectMiss(String path, String filter, boolean withoutMods) throws Throwable {
+        var missing = missingResource(path);
+        try {
+            WarmCapture.generatedNormal(missing, path, filter, withoutMods);
+            throw new AssertionError("Unexpected fallback for " + path);
+        } catch (RuntimeException e) { assert e == missing; }
+    }
+
+    private static void mediaBatches(AfapConfig base) throws Exception {
+        Path cache = base.cacheDir().resolve("batches");
+        var config = new AfapConfig(base.modDir(), base.gameDir(), cache, 1, true, false, false);
+        Path pack = cache.resolve("media/textures.pack");
+        Path index = pack.resolveSibling("index.zst");
+        var scratch = ByteBuffer.allocateDirect(6).putInt(1, 123).position(1).limit(5);
+        var original = ByteBuffer.allocate(4).putInt(123).array();
+        ProfileStore.MediaRef first, large, exact;
+        try (var store = new ProfileStore(config, "batch", 8, 4)) {
+            store.openDecode();
+            first = store.putMedia(TEXTURE, scratch);
+            assert scratch.position() == 1 && scratch.limit() == 5;
+            scratch.putInt(1, 456);
+            assert first.equals(store.putMedia(TEXTURE, original));
+            assert !Files.exists(pack);
+            store.putMedia(AUDIO, scratch); // exactly fills first batch
+            long size = Files.size(pack);
+            assert first.equals(store.putMedia(TEXTURE, original));
+            assert !Files.exists(index);
+            assert store.remember(first, original) && !store.canDecode(1);
+            assert !store.remember(new ProfileStore.MediaRef(AUDIO, first.hash()), original);
+            assert store.remember(new ProfileStore.MediaRef(SCRIPTS, first.hash()), original);
+            store.flushMedia();
+            assert Files.size(pack) == size && store.canDecode(4);
+            store.putMedia(AUDIO, new byte[3]);
+            large = store.putMedia(TEXTURE, new byte[17]);
+            exact = store.putMedia(TEXTURE, new byte[8]);
+            store.writeBlob("test", original);
+            store.publish(); // no pending bytes, but a dirty index
+        }
+        long size = Files.size(pack);
+        try (var store = new ProfileStore(config, "batch", 8, 4)) {
+            assert Arrays.equals(store.readMedia(first), original);
+            assert store.readMedia(large).length == 17 && store.readMedia(exact).length == 8;
+            store.openDecode();
+            assert Arrays.equals(store.decoded(first), original);
+            store.putMedia(TEXTURE, new byte[11]);
+            assert Files.size(pack) > size;
+        }
+        assert Files.size(pack) == size; // discarded before the next index commit
+
+        Path blocked = pack.resolveSibling("janino.pack");
+        Files.createDirectory(blocked);
+        try (var store = new ProfileStore(config, "batch", 8, 4)) {
+            store.writeBlob("test", new byte[1]);
+            store.putMedia(TEXTURE, new byte[13]);
+            try {
+                store.putMedia(SCRIPTS, new byte[8]);
+                throw new AssertionError("Expected failed pack write");
+            } catch (IOException expected) { /* path is a directory */ }
+            try {
+                store.publish();
+                throw new AssertionError("Published after a failed batch");
+            } catch (IOException expected) { assert expected.getMessage().contains("Incomplete media"); }
+        }
+        Files.delete(blocked);
+        assert Files.size(pack) == size;
+        try (var store = new ProfileStore(config, "batch")) {
+            assert Arrays.equals(original, store.readBlob("test"));
+            assert Arrays.equals(original, store.readMedia(first));
+        }
+        System.out.println("PASS media batching, buffer ownership, decode budget, rollback and publication");
+    }
+
+    private static void limitedMedia(AfapConfig config) throws Exception {
+        var buffer = ByteBuffer.allocateDirect(256 * 1024);
+        var refs = new ArrayList<ProfileStore.MediaRef>();
+        try (var store = new ProfileStore(config, "media-stress", 4L << 20, 1L << 20)) {
+            for (int i = 0; i < 512; i++) refs.add(store.putMedia(TEXTURE, buffer.putInt(0, i)));
+            store.writeBlob("test", new byte[1]);
+            store.publish();
+        }
+        try (var store = new ProfileStore(config, "media-stress")) {
+            for (int i = 0; i < refs.size(); i++)
+                assert ByteBuffer.wrap(store.readMedia(refs.get(i))).getInt() == i;
+        }
+        System.out.println("PASS 128 MiB of unique media under -Xmx64m");
+    }
+
     private static void limitedCapture(AfapConfig config) throws Exception {
         // More than one chunk. The live arrays and even one extra full copy cannot fit together.
         payload = new byte[5120][8192];
@@ -480,7 +626,7 @@ public final class AfapCoreTest {
         }
         var scripts = new HashMap<String, byte[]>();
         try (var store = new ProfileStore(config, "cold")) {
-            WarmCapture.start(store, config);
+            WarmCapture.start(store, config, null);
             WarmCapture.seed(scripts);
             assert scripts.isEmpty();
             scripts.put("script", code);
@@ -496,7 +642,7 @@ public final class AfapCoreTest {
             store.publish();
         }
         try (var store = new ProfileStore(config, "warm")) {
-            WarmCapture.start(store, config);
+            WarmCapture.start(store, config, null);
             var next = new HashMap<String, byte[]>();
             WarmCapture.seed(next);
             assert Arrays.equals(next.get("script"), code);
@@ -527,7 +673,7 @@ public final class AfapCoreTest {
         for (String pack : List.of("textures", "audio", "janino"))
             Files.writeString(config.cacheDir().resolve("decode/" + pack + ".pack"), "corrupt");
         try (var store = new ProfileStore(config, "corrupt")) {
-            WarmCapture.start(store, config);
+            WarmCapture.start(store, config, null);
             var next = new HashMap<String, byte[]>();
             WarmCapture.seed(next);
             assert next.isEmpty() && WarmCapture.hit(png("normal")) == null;

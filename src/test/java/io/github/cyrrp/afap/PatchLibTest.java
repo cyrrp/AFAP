@@ -86,7 +86,9 @@ public final class PatchLibTest {
             assert field(PatchLibBridge.class, null, "active") == null;
             return;
         }
-        if (!mode.equals("capture") && !mode.equals("restore") && !mode.equals("collision")) {
+        boolean broken = mode.equals("brokenHandler");
+        boolean mandatory = mode.equals("mandatory");
+        if (!broken && !mandatory && !mode.equals("capture") && !mode.equals("restore") && !mode.equals("collision")) {
             assert !AfapAgent.isActive();
             var log = Files.readString(Path.of(args[1]));
             assert log.contains("PASS_THROUGH") && log.contains("PatchLib") : log;
@@ -94,7 +96,7 @@ public final class PatchLibTest {
             return;
         }
 
-        boolean capture = mode.equals("capture");
+        boolean capture = mode.equals("capture") || broken;
         boolean partial = Boolean.getBoolean("afap.test.partial");
         assert agent("mode") == (capture ? AfapAgent.Mode.CAPTURE : AfapAgent.Mode.RESTORE);
         var inst = (Instrumentation) agent("instrumentation");
@@ -111,17 +113,30 @@ public final class PatchLibTest {
                     mod.resolve("jars/PatchLib.jar").toUri().toURL(), mod.resolve("fixture.jar").toUri().toURL()}, SYSTEM)) {
                 var before = HeapSnapshot.initialized(inst);
                 var plugin = loader.loadClass("patchlib.PatchLibModPlugin");
-                var faults = new Faults();
+                var faults = new Faults(broken);
                 if (partial) {
                     checkOriginals(loader);
-                    inst.addTransformer(faults, true);
                 }
+                if (partial || broken) inst.addTransformer(faults, true);
                 try {
                     plugin.getMethod("onApplicationLoad").invoke(plugin.getConstructor().newInstance());
                 } finally {
-                    if (partial) inst.removeTransformer(faults);
+                    if (partial || broken) inst.removeTransformer(faults);
                 }
-                if (partial) checkOriginals(loader);
+                if (broken) {
+                    try {
+                        PatchLibBridge.checkCapture();
+                        throw new AssertionError("Unexpected binding failure ignored");
+                    } catch (IOException expected) {
+                        assert expected.getCause().getMessage().contains("handler binding") : expected;
+                        assert !store.published();
+                        return;
+                    }
+                }
+                PatchLibBridge.checkCapture();
+                if (partial) {
+                    checkOriginals(loader);
+                }
                 checkLog(true);
                 assert SystemTarget.value() == 8;
                 assert !HeapSnapshot.initialized(inst).contains(plugin);
@@ -156,6 +171,7 @@ public final class PatchLibTest {
                 store.writeBlob("audio", new byte[0]);
                 store.writeBlob("gpu", new byte[0]);
                 store.publish();
+                if (partial) Files.write(game.resolve("sites"), sites());
                 var frozen = HeapSnapshot.frozen(store);
                 assert frozen.stream().noneMatch(n -> n.startsWith("patchlib/"));
                 assert frozen.contains(KNOWN.replace('.', '/'));
@@ -165,8 +181,22 @@ public final class PatchLibTest {
             assert "true".equals(System.getProperty("PatchLib_AgentAttached"));
             var registry = LoaderRegistry.restore(store, SYSTEM);
             HeapSnapshot.restore(store.readBlob("heap"), registry);
+            if (mandatory) {
+                inst.addTransformer(new Faults(false), true);
+                try {
+                    restoreWithOptionalDependency(inst, registry);
+                    throw new AssertionError("Lost a mandatory handler during replay");
+                } catch (IOException expected) {
+                    assert expected.getCause().getMessage().contains("handler binding") : expected;
+                    return;
+                }
+            }
             restoreWithOptionalDependency(inst, registry);
             checkLog(false);
+            if (partial) {
+                assert sites().equals(Files.readAllLines(game.resolve("sites")));
+                assert PatchSiteRegistry.getHandlers().stream().noneMatch(h -> h.handlerClassName().endsWith("$OptionalHooks"));
+            }
             PatchLibBridge.verify();
             hooks.finishRestore();
             var known = registry.restoredClass(KNOWN);
@@ -207,12 +237,13 @@ public final class PatchLibTest {
                     .findFirst().orElseThrow();
             if (partial) {
                 checkOriginals(loader);
-                inst.retransformClasses(loader.loadClass(REJECTED), loader.loadClass(BAD_CONSTANT));
+                inst.retransformClasses(loader.loadClass(REJECTED), loader.loadClass(BAD_CONSTANT),
+                        loader.loadClass(FORMAT), loader.loadClass(SCHEMA), loader.loadClass(FUTURE), loader.loadClass(MISSING));
                 checkOriginals(loader);
                 PatchLibBridge.verify();
                 assert store.published();
             }
-            assert PatchSiteRegistry.getSites(spec).size() == (partial ? 4 : 2) : PatchSiteRegistry.getSites(spec);
+            assert PatchSiteRegistry.getSites(spec).size() == (partial ? Files.readAllLines(game.resolve("sites")).size() + 1 : 2);
             assert PatchedClassRegistry.getPatches(KNOWN, "value").size() == 1;
             assert PatchedClassRegistry.getPatches(LATE, "value").size() == 1;
             PatchLib.togglePatch(handler);
@@ -232,26 +263,50 @@ public final class PatchLibTest {
 
     private static final String BAD_CONSTANT = "fixture.Fixture$BadConstant", REJECTED = "fixture.Fixture$Rejected";
 
+    private static final String FORMAT = "fixture.Fixture$InvalidFormat", SCHEMA = "fixture.Fixture$ChangedSchema";
+    private static final String FUTURE = "fixture.Fixture$FutureVersion", MISSING = "fixture.Fixture$MissingParent";
+
+    private static List<String> sites() {
+        var spec = PatchSiteRegistry.getHandlers().stream().filter(h -> h.handlerClassName().equals(HANDLER))
+                .findFirst().orElseThrow();
+        return PatchSiteRegistry.getSites(spec).stream().map(Object::toString).sorted().toList();
+    }
+
     private static void checkOriginals(ClassLoader loader) throws Exception {
         assert value(loader.loadClass(BAD_CONSTANT)) == 11;
         assert value(loader.loadClass(REJECTED)) == 12;
+        assert value(loader.loadClass(FORMAT)) == 13;
+        assert value(loader.loadClass(SCHEMA)) == 14;
+        assert value(loader.loadClass(FUTURE)) == 15;
+        assert value(loader.loadClass(MISSING)) == 16;
     }
 
-    // Only perturb the first installation. Byte Buddy rejects a Janino-style constant,
-    // while the JVM rejects the second method after PatchLib has generated its patch.
-    private static final class Faults implements ClassFileTransformer {
+    // Change the optional handler after discovery. A missing method is a local skip.
+    // An unresolvable parameter triggers the installer's outer catch(Throwable).
+    private record Faults(boolean broken) implements ClassFileTransformer {
         @Override public byte[] transform(ClassLoader loader, String name, Class<?> type,
                                           ProtectionDomain domain, byte[] input) {
-            if (type == null || !(type.getName().equals(BAD_CONSTANT) || type.getName().equals(REJECTED))) return null;
+            boolean handler = type == null && "fixture/Fixture$OptionalHooks".equals(name);
+            if (!handler && (type == null || !type.getName().startsWith("fixture.Fixture$"))) return null;
             var node = new ClassNode();
             new ClassReader(input).accept(node, 0);
-            if (type.getName().equals(BAD_CONSTANT)) {
-                node.fields.getFirst().value = 50;
-            } else {
-                var body = node.methods.stream().filter(m -> m.name.equals("value")).findFirst().orElseThrow().instructions;
-                body.clear();
-                body.add(new InsnNode(Opcodes.ACONST_NULL));
-                body.add(new InsnNode(Opcodes.IRETURN));
+            if (handler) {
+                var method = node.methods.stream().filter(m -> m.name.equals("add")).findFirst().orElseThrow();
+                if (broken) method.desc = "(Lmissing/Dependency;)V";
+                else method.name = "renamed";
+            } else switch (type.getName()) {
+                case BAD_CONSTANT -> node.fields.getFirst().value = 50;
+                case FORMAT -> node.methods.add(node.methods.getFirst());
+                case SCHEMA -> node.visitField(Opcodes.ACC_PUBLIC, "extra", "I", null, null);
+                case FUTURE -> node.version = Opcodes.V27 + 2;
+                case MISSING -> node.superName = "missing/Parent";
+                case REJECTED -> {
+                    var body = node.methods.stream().filter(m -> m.name.equals("value")).findFirst().orElseThrow().instructions;
+                    body.clear();
+                    body.add(new InsnNode(Opcodes.ACONST_NULL));
+                    body.add(new InsnNode(Opcodes.IRETURN));
+                }
+                default -> { return null; }
             }
             var writer = new ClassWriter(0);
             node.accept(writer);
@@ -331,7 +386,9 @@ public final class PatchLibTest {
             child(agent, "disabled", "CAPTURE preflightMs");
             child(agent, "orphan", "CAPTURE preflightMs");
             Files.writeString(enabled, "{\"enabledMods\":[\"patchlib\"]}");
+            child(agent, "brokenHandler", "PatchLib failed handler binding");
             child(agent, "capture", "PASS PatchLib capture");
+            child(agent, "mandatory", "PatchLib failed handler binding");
             for (int i = 0; i < Integer.getInteger("afap.test.restores", 2); i++)
                 child(agent, "restore", "PASS PatchLib restore");
             Path blob;
@@ -384,8 +441,12 @@ public final class PatchLibTest {
         if (child.waitFor() != 0 || !output.contains(expected) || output.contains("WARNING:"))
             throw new AssertionError(mode + "\n" + output);
         if (partial) {
-            assert output.contains("skippedClasses=2") : output;
+            assert output.contains("skippedClasses=6") : output;
             if (mode.equals("capture")) {
+                assert output.contains("skippedHandlers=1") && output.contains("OptionalHooks.add") : output;
+                assert output.contains("PatchLib skipped " + FORMAT) && output.contains("ClassFormatError") : output;
+                assert output.contains("PatchLib skipped " + SCHEMA) && output.contains("UnsupportedOperationException") : output;
+                assert output.contains("UnsupportedClassVersionError") && output.contains("NoClassDefFoundError") : output;
                 assert output.contains("PatchLib skipped " + BAD_CONSTANT) && output.contains("incompatible default value") : output;
                 assert output.contains("PatchLib skipped " + REJECTED) && output.contains("VerifyError") : output;
             }

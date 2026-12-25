@@ -5,6 +5,7 @@ import java.io.*;
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 import java.nio.*;
+import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.LongAdder;
@@ -17,6 +18,8 @@ public final class WarmCapture {
     static boolean expensive(long nanos) { return nanos >= 2_000_000; }
     private static volatile WarmCapture active;
     private final ProfileStore store;
+    private final Path normals;
+    private final LongAdder generatedNormals = new LongAdder();
     private final FutureTask<MediaRef> environment;
     private final List<Map<String, byte[]>> compilers = new ArrayList<>();
     private final Set<String> preloaded = ConcurrentHashMap.newKeySet();
@@ -36,15 +39,16 @@ public final class WarmCapture {
         }
     }
 
-    private WarmCapture(ProfileStore store, AfapConfig config) throws IOException {
+    private WarmCapture(ProfileStore store, AfapConfig config, Path normals) throws IOException {
         this.store = store;
+        this.normals = normals;
         store.openDecode();
         environment = new FutureTask<>(() -> ProfileStore.scriptKey(config));
         Thread.ofPlatform().daemon().name("AFAP script fingerprint").start(environment);
     }
 
-    static void start(ProfileStore store, AfapConfig config) throws IOException {
-        active = new WarmCapture(store, config);
+    static void start(ProfileStore store, AfapConfig config, Path normals) throws IOException {
+        active = new WarmCapture(store, config, normals);
     }
 
     static void discard() { active = null; }
@@ -54,6 +58,8 @@ public final class WarmCapture {
         discard();
         cache.sources.clear();
         cache.saveScripts();
+        if (cache.generatedNormals.sum() != 0)
+            AfapAgent.log("GraphicsLib newly generated normals loaded=" + cache.generatedNormals.sum());
         AfapAgent.log("DecodeCache PNG " + cache.png + " OGG " + cache.ogg);
         AfapAgent.log("Janino preloaded=" + cache.preloaded.size() + " hits=" + cache.janinoHits
                 + " JSON hits=" + cache.json + " negativeHits=" + cache.negative);
@@ -100,6 +106,30 @@ public final class WarmCapture {
 
     private static String missing(String path) {
         return "Resource [" + path + "] not found in game and mod resources.";
+    }
+
+    // FR indexes files before GraphicsLib writes its normal maps. Only handle a
+    // confirmed miss for an unfiltered mod lookup during this startup.
+    public static InputStream generatedNormal(Throwable failure, String path, String filter, boolean withoutMods)
+            throws Throwable {
+        var cache = active;
+        if (cache == null || cache.normals == null || withoutMods || filter != null || path == null
+                || !path.startsWith("cache/") || !path.endsWith("_normal.png")
+                || failure.getClass() != RuntimeException.class || !missing(path).equals(failure.getMessage()))
+            throw failure;
+        String name = path.substring(6);
+        if (name.contains("/") || name.contains("\\") || name.contains(":") || name.indexOf(0) >= 0)
+            throw failure;
+        try {
+            Path file = cache.normals.resolve(name);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw failure;
+            var input = Files.newInputStream(file);
+            cache.generatedNormals.increment();
+            return input;
+        } catch (IOException | InvalidPathException e) {
+            failure.addSuppressed(e);
+            throw failure;
+        }
     }
 
     public static void seed(Map<String, byte[]> bytecodes) {
@@ -181,8 +211,8 @@ public final class WarmCapture {
                     var in = ByteBuffer.wrap(data);
                     long nanos = in.getLong();
                     result = type.getConstructor().newInstance();
-                    if (audio) sound(result, channels, in);
-                    else texture(result, in);
+                    if (audio) sound(result, channels, in, null);
+                    else texture(result, in, null);
                     stats.hits.increment();
                     stats.saved.add(nanos - (System.nanoTime() - lookup));
                 }
@@ -200,7 +230,9 @@ public final class WarmCapture {
             var cache = active;
             if (cache == null || !expensive(nanos)) return;
             try {
-                ByteBuffer data = channels == null ? texture(value, null) : sound(value, channels, null);
+                ByteBuffer data = channels == null ? texture(value, null, cache.store)
+                        : sound(value, channels, null, cache.store);
+                if (data == null) return;
                 data.putLong(0, nanos);
                 if (cache.store.remember(key, data.array())) stats.stored.increment();
             } catch (ReflectiveOperationException | RuntimeException e) {
@@ -241,12 +273,16 @@ public final class WarmCapture {
         return ByteBuffer.allocateDirect(in.remaining()).order(ByteOrder.nativeOrder()).put(in).flip();
     }
 
-    private static ByteBuffer texture(Object value, ByteBuffer data) throws ReflectiveOperationException {
+    private static ByteBuffer texture(Object value, ByteBuffer data, ProfileStore store) throws ReflectiveOperationException {
         boolean read = data != null;
         Class<?> type = value.getClass();
         Field buffer = type.getField("buffer");
         ByteBuffer pixels = read ? null : ((ByteBuffer) buffer.get(value)).duplicate();
-        if (!read) data = ByteBuffer.allocate(8 + 8 * 4 + pixels.remaining()).position(8);
+        if (!read) {
+            int size = Math.addExact(40, pixels.remaining());
+            if (!store.canDecode(size)) return null;
+            data = ByteBuffer.allocate(size).position(8);
+        }
         for (String name : List.of("imageWidth", "imageHeight", "width", "height")) {
             Field field = type.getField(name);
             if (read) field.setInt(value, data.getInt());
@@ -266,7 +302,7 @@ public final class WarmCapture {
     }
 
     // RC10 reuses one obfuscated name for both a ByteBuffer and an int.
-    private static ByteBuffer sound(Object value, String channels, ByteBuffer data)
+    private static ByteBuffer sound(Object value, String channels, ByteBuffer data, ProfileStore store)
             throws ReflectiveOperationException {
         Field pcm = null, rate = null, count = null;
         for (Field field : value.getClass().getFields()) {
@@ -282,7 +318,9 @@ public final class WarmCapture {
             return data;
         }
         var bytes = ((ByteBuffer) pcm.get(value)).duplicate();
-        return ByteBuffer.allocate(16 + bytes.remaining()).position(8)
+        int size = Math.addExact(16, bytes.remaining());
+        if (!store.canDecode(size)) return null;
+        return ByteBuffer.allocate(size).position(8)
                 .putInt(count.getInt(value)).putInt(rate.getInt(value)).put(bytes);
     }
 }

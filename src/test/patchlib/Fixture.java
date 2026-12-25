@@ -25,6 +25,22 @@ public final class Fixture {
         public int value() { return 12; }
     }
 
+    public static class InvalidFormat implements Target {
+        public int value() { return 13; }
+    }
+
+    public static class ChangedSchema implements Target {
+        public int value() { return 14; }
+    }
+
+    public static class FutureVersion implements Target {
+        public int value() { return 15; }
+    }
+
+    public static class MissingParent implements Target {
+        public int value() { return 16; }
+    }
+
     public static class Late implements Target {
         public int value() { return 50; }
     }

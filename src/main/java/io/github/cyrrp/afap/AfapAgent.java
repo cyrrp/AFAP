@@ -96,7 +96,7 @@ public final class AfapAgent {
             boolean capture = mode == Mode.CAPTURE;
             store.openMedia(capture);
             if (capture) {
-                WarmCapture.start(store, config);
+                WarmCapture.start(store, config, profile.normals());
                 GpuSnapshot.start(store);
                 AudioSnapshot.start(store);
             } else image = new Image(store);
@@ -123,10 +123,12 @@ public final class AfapAgent {
         if (mode != Mode.CAPTURE || before == null) return;
         long start = System.nanoTime();
         try {
+            PatchLibBridge.checkCapture();
             verifyCodex();
             var reads = LunaTracker.stop();
             WarmCapture.finish();
             hooks.removeTemporary(instrumentation);
+            store.flushMedia();
             GpuSnapshot.capture();
             AudioSnapshot.capture();
             store.flushMedia();

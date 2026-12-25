@@ -36,10 +36,22 @@ public final class ProfileStore implements AutoCloseable {
     private final Map<MediaRef, byte[]> pending = new LinkedHashMap<>();
     private final Map<MediaRef, Slice> decoded = new HashMap<>();
     private final Map<MediaRef, byte[]> additions = new HashMap<>();
+    private final long mediaLimit, decodeLimit;
+    private long pendingBytes, decodeBytes;
+    private int batches, mediaCount;
+    // Original pack lengths until index.zst commits all drained batches.
+    private final Map<Path, Long> uncommitted = new HashMap<>();
+    private boolean mediaFailed;
     private Path stage;
     private final Set<String> incomplete = new HashSet<>();
 
     public ProfileStore(AfapConfig config, String fingerprint) throws IOException {
+        this(config, fingerprint, 128L << 20, 256L << 20);
+    }
+
+    ProfileStore(AfapConfig config, String fingerprint, long mediaLimit, long decodeLimit) throws IOException {
+        this.mediaLimit = mediaLimit;
+        this.decodeLimit = decodeLimit;
         cache = config.cacheDir();
         level = config.compressionLevel();
         profile = cache.resolve("profiles").resolve(segment(fingerprint));
@@ -185,29 +197,49 @@ public final class ProfileStore implements AutoCloseable {
         }
     }
 
+    private void drainBatch() throws IOException {
+        if (pending.isEmpty()) return;
+        mediaFailed = true;
+        append(pending, index, media, level, uncommitted);
+        mediaFailed = false;
+        batches++;
+        pendingBytes = 0;
+    }
+
     synchronized void flushMedia() throws IOException {
+        if (mediaFailed) throw new IOException("Incomplete media write");
         long start = System.nanoTime();
-        int mediaCount = pending.size(), decodeCount = additions.size();
-        if (!pending.isEmpty()) append(pending, index, media, level);
+        int decodeCount = additions.size();
+        drainBatch();
+        if (!uncommitted.isEmpty()) {
+            mediaFailed = true;
+            saveIndex(index, media, level);
+            uncommitted.clear();
+            mediaFailed = false;
+        }
         long split = System.nanoTime();
         if (!additions.isEmpty()) {
             try {
                 Files.createDirectories(decode);
-                append(additions, decoded, decode, 1);
+                append(additions, decoded, decode, 1, null);
+                saveIndex(decoded, decode, 1);
             } catch (IOException e) {
                 AfapAgent.log("decode cache write skipped " + e);
             } finally {
                 additions.clear();
             }
         }
-        AfapAgent.log("media=" + mediaCount + " flushMediaMs=" + (split - start) / 1e6
-                + " decode=" + decodeCount + " flushDecodeMs=" + (System.nanoTime() - split) / 1e6);
+        AfapAgent.log("media=" + mediaCount + " batches=" + batches + " flushMediaMs=" + (split - start) / 1e6
+                + " decode=" + decodeCount + " decodeBytes=" + decodeBytes
+                + " flushDecodeMs=" + (System.nanoTime() - split) / 1e6);
+        batches = mediaCount = 0;
+        decodeBytes = 0;
     }
 
     public void publish() throws IOException {
         if (stage == null) throw new IllegalStateException("No staged profile");
         if (!incomplete.isEmpty()) throw new IOException("Incomplete blobs in stage: " + incomplete);
-        if (!pending.isEmpty() || !additions.isEmpty()) flushMedia();
+        if (mediaFailed || !uncommitted.isEmpty() || !pending.isEmpty() || !additions.isEmpty()) flushMedia();
         Files.createFile(stage.resolve("ready"));
         Path previous = moveToQuarantine(profile);
         try {
@@ -245,11 +277,31 @@ public final class ProfileStore implements AutoCloseable {
         };
     }
 
-    public synchronized MediaRef putMedia(Kind kind, byte[] bytes) throws IOException {
-        openMedia(true);
-        var key = new MediaRef(kind, HexFormat.of().formatHex(sha256().digest(bytes)));
-        if (!index.containsKey(key)) pending.putIfAbsent(key, bytes);
-        return key;
+    public MediaRef putMedia(Kind kind, byte[] bytes) throws IOException {
+        return putMedia(kind, ByteBuffer.wrap(bytes));
+    }
+
+    // Hash the caller's view before copying. The GL scratch buffer and OpenAL PCM
+    // are reusable immediately after this call, including on a cache hit.
+    MediaRef putMedia(Kind kind, ByteBuffer source) throws IOException {
+        var digest = sha256();
+        digest.update(source.duplicate());
+        var key = new MediaRef(kind, HexFormat.of().formatHex(digest.digest()));
+        synchronized (this) {
+            openMedia(true);
+            if (mediaFailed) throw new IOException("Incomplete media write");
+            if (index.containsKey(key) || pending.containsKey(key)) return key;
+            int size = source.remaining();
+            if (pendingBytes + size > mediaLimit) drainBatch();
+            byte[] copy = new byte[size];
+            source.duplicate().get(copy);
+            pending.put(key, copy);
+            pendingBytes += size;
+            mediaCount++;
+            // An oversized mip gets a batch of its own.
+            if (pendingBytes >= mediaLimit) drainBatch();
+            return key;
+        }
     }
 
     public byte[] readMedia(MediaRef ref) throws IOException {
@@ -286,9 +338,17 @@ public final class ProfileStore implements AutoCloseable {
         return read(decode.resolve(packFile(key.kind)), slice);
     }
 
+    // Bound optional PNG/OGG copies independently of the single Janino script bundle.
+    synchronized boolean canDecode(long size) {
+        return size <= decodeLimit - decodeBytes;
+    }
+
     synchronized boolean remember(MediaRef key, byte[] bytes) {
         if (writer == null) throw new IllegalStateException("Missing cache lock");
-        return additions.putIfAbsent(key, bytes) == null;
+        if (key.kind != Kind.SCRIPTS && !canDecode(bytes.length)) return false;
+        if (additions.putIfAbsent(key, bytes) != null) return false;
+        if (key.kind != Kind.SCRIPTS) decodeBytes += bytes.length;
+        return true;
     }
 
     private static byte[] read(Path path, Slice slice) throws IOException {
@@ -301,13 +361,14 @@ public final class ProfileStore implements AutoCloseable {
         }
     }
 
-    private static void append(Map<MediaRef, byte[]> entries, Map<MediaRef, Slice> target, Path dir, int compression)
-            throws IOException {
+    private static void append(Map<MediaRef, byte[]> entries, Map<MediaRef, Slice> target, Path dir,
+                               int compression, Map<Path, Long> originalSizes) throws IOException {
         for (Kind kind : Kind.values()) {
             if (entries.keySet().stream().noneMatch(key -> key.kind == kind)) continue;
             Path path = dir.resolve(packFile(kind));
             try (var file = Files.newOutputStream(path, CREATE, APPEND)) {
                 long offset = Files.size(path);
+                if (originalSizes != null) originalSizes.putIfAbsent(path, offset);
                 for (var it = entries.entrySet().iterator(); it.hasNext();) {
                     var entry = it.next();
                     if (entry.getKey().kind != kind) continue;
@@ -318,6 +379,9 @@ public final class ProfileStore implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private static void saveIndex(Map<MediaRef, Slice> target, Path dir, int compression) throws IOException {
         var out = ByteBuffer.allocate(target.size() * 45);
         target.forEach((key, slice) -> out.put((byte) key.kind.ordinal()).put(HexFormat.of().parseHex(key.hash))
                 .putLong(slice.offset).putInt(slice.length));
@@ -338,6 +402,14 @@ public final class ProfileStore implements AutoCloseable {
         var lock = writer;
         writer = null;
         try (lock) {
+            for (var pack : uncommitted.entrySet()) {
+                try (var file = FileChannel.open(pack.getKey(), WRITE)) {
+                    file.truncate(pack.getValue());
+                } catch (IOException e) {
+                    AfapAgent.log("media rollback failed " + e);
+                }
+            }
+            uncommitted.clear();
             if (stage != null) {
                 try (var files = Files.newDirectoryStream(stage)) {
                     for (Path file : files) Files.delete(file);
@@ -447,7 +519,7 @@ public final class ProfileStore implements AutoCloseable {
         return profile(config, flags).fingerprint();
     }
 
-    record Profile(String fingerprint, Path patchLib) {}
+    record Profile(String fingerprint, Path patchLib, Path normals) {}
 
     static Profile profile(AfapConfig config, List<String> flags) throws IOException {
         Path core = config.gameDir().resolve("starsector-core");
@@ -463,9 +535,16 @@ public final class ProfileStore implements AutoCloseable {
         if (hasDds) scans.add(scan(dds, 3, cache));
         String enabled = readJson(enabledFile);
         var active = enabledMods(config, mods, enabled);
-        for (Path dir : active.roots()) scans.add(scan(dir, 3, cache));
+        for (Path dir : active.roots()) {
+            Path generated = null;
+            if (dir.equals(active.prepatcher())) generated = dir.resolve("cache/bindings.cache");
+            if (dir.equals(active.graphicsLib())) generated = dir.resolve("cache");
+            scans.add(scan(dir, 3, cache, generated));
+        }
         var digest = sha256();
         add(digest, FORMAT_VERSION);
+        // Older cold snapshots can lack maps written after FR indexed the mods.
+        if (active.graphicsLib() != null) add(digest, "GraphicsLib live normals v1");
         add(digest, hasDds ? "DDSCache" : "no DDSCache");
         add(digest, Runtime.version().toString());
         if (active.patchLib() != null) {
@@ -486,7 +565,8 @@ public final class ProfileStore implements AutoCloseable {
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
-        return new Profile(HexFormat.of().formatHex(digest.digest()), active.patchLib());
+        Path normals = active.graphicsLib() == null ? null : active.graphicsLib().resolve("cache");
+        return new Profile(HexFormat.of().formatHex(digest.digest()), active.patchLib(), normals);
     }
 
     private static boolean ignoredFlag(String flag) {
@@ -496,7 +576,7 @@ public final class ProfileStore implements AutoCloseable {
                 || (flag.startsWith("-javaagent:") && flag.contains("AFAPAgent.jar"));
     }
 
-    private record EnabledMods(List<Path> roots, Path patchLib) {}
+    private record EnabledMods(List<Path> roots, Path patchLib, Path prepatcher, Path graphicsLib) {}
 
     private static EnabledMods enabledMods(AfapConfig config, Path mods, String enabled) throws IOException {
         var array = ENABLED.matcher(enabled);
@@ -515,7 +595,7 @@ public final class ProfileStore implements AutoCloseable {
             }
         }
         var roots = new ArrayList<Path>();
-        Path patchLib = null;
+        Path patchLib = null, prepatcher = null, graphicsLib = null;
         for (String id : wanted) {
             if (!found.containsKey(id)) {
                 AfapAgent.log("skipping missing enabled mod " + id);
@@ -525,9 +605,13 @@ public final class ProfileStore implements AutoCloseable {
                 if (found.get(id).size() != 1) throw new IOException("Ambiguous PatchLib installation " + found.get(id));
                 patchLib = found.get(id).getFirst();
             }
+            if (found.get(id).size() == 1) {
+                if (id.equals("starsector_prepatcher")) prepatcher = found.get(id).getFirst();
+                if (id.equals("shaderLib")) graphicsLib = found.get(id).getFirst();
+            }
             for (Path dir : found.get(id)) if (!dir.equals(config.modDir())) roots.add(dir);
         }
-        return new EnabledMods(roots, patchLib);
+        return new EnabledMods(roots, patchLib, prepatcher, graphicsLib);
     }
 
     // Capture only. Hash entire jars (including scripts, headers and manifests) in resolution order.
@@ -597,28 +681,34 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip) {
+        return scan(root, depth, skip, null);
+    }
+
+    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated) {
         return ForkJoinTask.adapt(() -> {
-            try { return metadata(root, depth, skip); }
+            try { return metadata(root, depth, skip, generated); }
             catch (IOException e) { throw new UncheckedIOException(e); }
         }).fork();
     }
 
-    private static byte[] metadata(Path root, int depth, Path skip) throws IOException {
+    private static byte[] metadata(Path root, int depth, Path skip, Path generated) throws IOException {
         var bytes = new ByteArrayOutputStream();
         var out = new DataOutputStream(bytes);
         out.writeUTF(root.toString());
+        int header = bytes.size();
         var children = new ArrayList<ForkJoinTask<byte[]>>();
         int prefix = root.toString().length() + 1;
         // NTFS enumerates names in order. Never open assets to hash their contents.
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                if (skipDirectory(root, dir, skip)) return FileVisitResult.SKIP_SUBTREE;
+                if (dir.equals(generated) || skipDirectory(root, dir, skip)) return FileVisitResult.SKIP_SUBTREE;
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
-                children.add(scan(dir, depth - 1, skip));
+                children.add(scan(dir, depth - 1, skip, generated));
                 return FileVisitResult.SKIP_SUBTREE;
             }
 
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                if (file.equals(generated)) return FileVisitResult.CONTINUE;
                 String name = file.toString().substring(prefix);
                 String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
                 if (lower.endsWith(".log") || lower.endsWith(".bak") || lower.endsWith(".old")
@@ -632,6 +722,10 @@ public final class ProfileStore implements AutoCloseable {
             }
         });
         for (var child : children) out.write(child.join());
+        // Prepatcher creates cache/ alongside bindings.cache after AFAP preflight.
+        // Its otherwise empty parent must hash exactly like an absent directory.
+        if (generated != null && root.equals(generated.getParent()) && bytes.size() == header)
+            return new byte[0];
         return bytes.toByteArray();
     }
 
