@@ -32,8 +32,9 @@ $agent = "$PSScriptRoot\agent\AFAPAgent.jar"
 New-Item -ItemType Directory -Force "$work\tmp", "$PSScriptRoot\agent" | Out-Null
 $oldTmp, $oldTemp = $env:TMP, $env:TEMP
 # Compile only the files supplied explicitly. PatchLib's JAR also contains Java sources.
-$compile = @('-J-XX:-UsePerfData','--release','27','-encoding','UTF-8','-Xlint:all','-Werror',
-             '-implicit:none','--source-path',"$work\empty-source-path")
+$compilerFlags = @('-J-XX:-UsePerfData','-encoding','UTF-8','-Xlint:all','-Werror',
+                   '-implicit:none','--source-path',"$work\empty-source-path")
+$compile = $compilerFlags + @('--release','27')
 $main = Get-ChildItem "$PSScriptRoot\src\main\java" -Recurse -Filter *.java
 $libs = Get-ChildItem "$PSScriptRoot\lib\*.jar"
 Push-Location $work
@@ -67,7 +68,7 @@ try {
     Invoke-JdkTool javac @compile -cp "compile/java.base;../lib/*;$LwjglJar;$api;$patchAgent" -d out $main.FullName
     if (Get-ChildItem out -Exclude io) { throw 'Unexpected compile-only classes in AFAP output' }
     $pkg = 'io/github/cyrrp/afap'
-    # Private resource root keeps game and mod versions of ASM and JNI independent.
+    # JNI stays private. ASM moves to the agent's classpath root below.
     New-Item -ItemType Directory out/afap-libs | Out-Null
     Move-Item -LiteralPath "out/$pkg/LambdaCollector.class" out/afap-libs
     Push-Location out/afap-libs
@@ -91,7 +92,8 @@ try {
         Invoke-JdkTool java '-XX:-UsePerfData' --enable-native-access=ALL-UNNAMED "-Djava.io.tmpdir=$work\tmp" `
             "-Dafap.gameDir=$work\tmp\game" "-Dafap.cacheDir=$work\tmp\cache" "-javaagent:$agent" -ea -cp "tests;$agent;$json" io.github.cyrrp.afap.AfapCoreTest
         Invoke-JdkTool java '-XX:-UsePerfData' --enable-native-access=ALL-UNNAMED "-Djava.io.tmpdir=$work\tmp" -ea -cp "tests;$agent" io.github.cyrrp.afap.AgentTest
-        Invoke-JdkTool javac @compile -cp $patchAgent -d tests/fixture-mod "$PSScriptRoot\src\test\patchlib\Fixture.java"
+        # Exercise mods built for the running JDK, including class file major 72 on JDK 28.
+        Invoke-JdkTool javac @compilerFlags -cp $patchAgent -d tests/fixture-mod "$PSScriptRoot\src\test\patchlib\Fixture.java"
         Invoke-JdkTool jar '-J-XX:-UsePerfData' cf fixture.jar -C tests/fixture-mod .
         Invoke-JdkTool java '-XX:-UsePerfData' "-Djava.io.tmpdir=$work\tmp" -ea `
             -cp "$work\tests;$agent;$api;$LwjglJar;$core\lwjgl_util.jar;$json" `

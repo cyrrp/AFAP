@@ -43,7 +43,7 @@ The first launch loads normally. AFAP finishes saving the cache in the backgroun
 
 Changes to enabled mods, their files, JVM flags or Java version trigger a rebuild. AFAP reuses unchanged textures and sounds, expensive PNG and OGG decodes, and compiled scripts when compatible.
 
-With GraphicsLib enabled, upgrading to 0.4.0 rebuilds the snapshot once. Keep your existing normal maps. During capture, AFAP can read newly generated maps that Faster Rendering hasn't indexed yet. Creating the GraphicsLib cache or StarsectorPrepatcher's `cache/bindings.cache` won't trigger another rebuild.
+With GraphicsLib enabled, upgrading from a version older than 0.4.0 rebuilds the snapshot once. Keep your existing normal maps. During capture, AFAP can read newly generated maps that Faster Rendering hasn't indexed yet. Creating the GraphicsLib cache or StarsectorPrepatcher's `cache/bindings.cache` won't trigger another rebuild.
 
 LunaSettings changes apply on the next launch without a rebuild unless the affected mod's settings were read during startup. Starsector's own launcher and gameplay preferences reload every time.
 
@@ -52,6 +52,8 @@ If a cached snapshot ever fails to load, AFAP automatically discards it and fall
 Check `mods\AFAP\afap.log` after launch to see whether AFAP ran `CAPTURE`, `RESTORE`, or fell back to `PASS_THROUGH` (and why).
 
 A successful first launch logs `published`. Check for `RESTORE` and `restored` on the next launch. If the cache keeps rebuilding, save a copy of `afap.log` after each run. Each launch replaces the previous log.
+
+If AFAP 0.4.0 reports `Unsupported class file major version 72` in `PatchLibPlan.validate`, update AFAP to 0.4.1 or later. AFAP bundles ASM 9.11.1 to read Java 28 classes. Keep your cache and launch again.
 
 With PatchLib 1.1.2, AFAP records classes that PatchLib left unpatched and handlers it could not bind during startup. Look for `PatchLib skipped`, `skippedClasses` and `skippedHandlers` in the capture log. Those patches stay inactive on restore. Check `starsector.log` for the underlying mod errors. A failed replay of a previously applied patch still invalidates the snapshot.
 
