@@ -79,6 +79,8 @@ try {
         Copy-Item "$PSScriptRoot/lib/ASM-LICENSE.txt" .
     } finally { Pop-Location }
     Move-Item -LiteralPath out/afap-libs/org out/org
+    # Patch the extracted reader only. The official build dependencies stay intact.
+    Invoke-JdkTool java '-XX:-UsePerfData' -cp '../lib/*' ../src/build/AsmPreview.java out/org/objectweb/asm/ClassReader.class
     @('Premain-Class: io.github.cyrrp.afap.AfapAgent','Can-Retransform-Classes: true','') |
         Set-Content -Encoding ascii manifest.mf
     Invoke-JdkTool jar '-J-XX:-UsePerfData' cfm $agent manifest.mf -C out .

@@ -36,6 +36,7 @@ public final class AgentTest {
         assert AfapAgent.select(new AfapConfig(dir, dir, dir, 1, false, false, false), true) == PASS_THROUGH;
         assert AfapAgent.select(new AfapConfig(dir, dir, dir, 1, true, true, false), true) == CAPTURE;
 
+        rollingLog(Files.createTempDirectory(dir, "afap-log-"));
         shutdown(config);
         overlay();
         var errors = new java.io.ByteArrayOutputStream();
@@ -59,6 +60,31 @@ public final class AgentTest {
         String output = new String(child.getInputStream().readAllBytes());
         assert child.waitFor() == 79 && output.contains("exiting 79") : output;
         System.out.println("PASS mode selection, hooks, fallback, gameplay errors and startup exit 79");
+    }
+
+    private static void rollingLog(Path dir) throws IOException {
+        Path file = dir.resolve("afap.log");
+        try (var first = new RollingLog(dir, 1024)) {
+            first.println("first startup");
+        }
+        try (var second = new RollingLog(dir, 1024)) {
+            second.println("second startup");
+            String text = Files.readString(file);
+            assert text.lines().filter(line -> line.contains("=== Startup ")).count() == 2;
+            assert text.contains("first startup") && text.contains("second startup");
+            for (int i = 0; i < 5; i++) second.println("batch" + i + "X".repeat(1024));
+            second.trace(new IOException("trace preserved"));
+        }
+        assert Files.readString(file).contains("IOException: trace preserved");
+        for (int i = 1; i <= 3; i++) {
+            Path archive = dir.resolve("afap.log." + i);
+            assert Files.readString(archive).contains("batch" + (5 - i));
+            Files.delete(archive);
+        }
+        assert !Files.exists(dir.resolve("afap.log.4"));
+        Files.delete(file);
+        Files.delete(dir);
+        System.out.println("PASS log append across starts and three rolling backups");
     }
 
     private static void overlay() {

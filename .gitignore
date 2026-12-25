@@ -2,6 +2,7 @@
 /build/
 /cache/
 /afap.log
+/afap.log.[123]
 *.class
 .idea/
 *.iml

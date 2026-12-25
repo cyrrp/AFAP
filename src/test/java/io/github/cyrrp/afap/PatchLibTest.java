@@ -9,6 +9,7 @@ import patchlib.api.PatchLib;
 import patchlib.api.query.ClassQuery;
 
 import java.io.IOException;
+import java.lang.classfile.ClassFile;
 import java.lang.instrument.Instrumentation;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.invoke.*;
@@ -21,10 +22,13 @@ import org.objectweb.asm.Opcodes;
 import java.lang.reflect.*;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 
 /** Independent JVMs with the released mod, its bundled tests and real Instrumentation. No game entry point. */
 public final class PatchLibTest {
@@ -91,6 +95,7 @@ public final class PatchLibTest {
         if (!broken && !mandatory && !mode.equals("capture") && !mode.equals("restore") && !mode.equals("collision")) {
             assert !AfapAgent.isActive();
             var log = Files.readString(Path.of(args[1]));
+            log = log.substring(log.lastIndexOf("[AFAP] === Startup "));
             assert log.contains("PASS_THROUGH") && log.contains("PatchLib") : log;
             if (mode.equals("corrupt")) assert log.contains("quarantined") : log;
             return;
@@ -404,6 +409,7 @@ public final class PatchLibTest {
             child(agent, "capture", "PASS PatchLib capture", true);
             child(agent, "restore", "PASS PatchLib restore", true);
             child(agent, "collision", "PatchLib skipped host mismatch", true);
+            previewRoundTrip(agent);
             Path info = mod.resolve("mod_info.json");
             String original = Files.readString(info);
             Files.writeString(info, original.replace("1.1.2", "1.1.3"));
@@ -423,14 +429,57 @@ public final class PatchLibTest {
         }
     }
 
+    private static void previewRoundTrip(Path agent) throws Exception {
+        // Copy the fixture with just one patched host marked as preview.
+        String host = KNOWN.replace('.', '/') + ".class";
+        try (var source = new JarFile("fixture.jar");
+             var out = new JarOutputStream(Files.newOutputStream(mod.resolve("fixture.jar")))) {
+            assert source.getEntry(host) != null;
+            for (var entry : Collections.list(source.entries())) {
+                out.putNextEntry(new JarEntry(entry.getName()));
+                try (var in = source.getInputStream(entry)) {
+                    if (entry.getName().equals(host)) out.write(previewHost(in.readAllBytes()));
+                    else in.transferTo(out);
+                }
+                out.closeEntry();
+            }
+        }
+        child(agent, "capture", "PASS PatchLib capture", false, "--enable-preview");
+        child(agent, "restore", "PASS PatchLib restore", false, "--enable-preview");
+    }
+
+    private static byte[] previewHost(byte[] original) {
+        var node = new ClassNode();
+        new ClassReader(original).accept(node, 0);
+        node.version = ClassFile.latestMajorVersion() | Opcodes.V_PREVIEW;
+        // JDK 28 preview changes the access flags in this optional metadata.
+        node.innerClasses.clear();
+        var writer = new ClassWriter(0);
+        node.accept(writer);
+        byte[] bytes = writer.toByteArray();
+        var copy = new ClassWriter(0);
+        new ClassReader(bytes).accept(copy, 0);
+        assert new ClassReader(copy.toByteArray()).readInt(4) == node.version;
+        for (int invalid : new int[]{Opcodes.V28 | (1 << 16), Opcodes.V28 + 1, (Opcodes.V28 + 1) | Opcodes.V_PREVIEW}) {
+            try {
+                new ClassReader(ByteBuffer.wrap(bytes.clone()).putInt(4, invalid).array());
+                throw new AssertionError("Unexpected class version accepted " + invalid);
+            } catch (IllegalArgumentException expected) {
+                assert expected.getMessage().contains("Unsupported class file version") : expected;
+            }
+        }
+        return bytes;
+    }
+
     private static void child(Path agent, String mode, String expected) throws Exception {
         child(agent, mode, expected, false);
     }
 
-    private static void child(Path agent, String mode, String expected, boolean partial) throws Exception {
+    private static void child(Path agent, String mode, String expected, boolean partial, String... options) throws Exception {
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java.exe").toString(),
                 "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-ea",
                 "-Djava.io.tmpdir=" + game, "-Dafap.gameDir=" + game, "-Dafap.cacheDir=" + game.resolve("cache")));
+        command.addAll(List.of(options));
         if (partial) command.add("-Dafap.test.partial=true");
         if (mode.equals("orphan")) command.add("-javaagent:" + mod.resolve("jars/PatchLibAgent.jar"));
         command.addAll(List.of("-javaagent:" + agent, "-cp", System.getProperty("java.class.path"),
@@ -452,7 +501,8 @@ public final class PatchLibTest {
             }
         }
         output.lines().filter(line -> line.startsWith("[AFAP] PatchLib handlers=")).forEach(System.out::println);
-        System.out.println("PASS PatchLib " + mode + (partial ? " with skipped patches" : ""));
+        System.out.println("PASS PatchLib " + mode + (partial ? " with skipped patches" : "")
+                + (options.length == 0 ? "" : " " + String.join(" ", options)));
     }
 
     private static int value(Class<?> type) throws Exception {

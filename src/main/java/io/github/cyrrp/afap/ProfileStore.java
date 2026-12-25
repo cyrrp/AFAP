@@ -43,6 +43,7 @@ public final class ProfileStore implements AutoCloseable {
     private final Map<Path, Long> uncommitted = new HashMap<>();
     private boolean mediaFailed;
     private Path stage;
+    private Path pendingInputs;
     private final Set<String> incomplete = new HashSet<>();
 
     public ProfileStore(AfapConfig config, String fingerprint) throws IOException {
@@ -119,6 +120,28 @@ public final class ProfileStore implements AutoCloseable {
 
     public boolean published() {
         return Files.isRegularFile(profile.resolve("ready"));
+    }
+
+    void trackInputs(ProfileDiagnostics inputs, boolean capture, boolean published) {
+        pendingInputs = inputs.prepare(profile.getFileName().toString(), capture, published);
+    }
+
+    void commitInputs() {
+        if (pendingInputs == null) return;
+        try {
+            Files.move(pendingInputs, cache.resolve(ProfileDiagnostics.FILE), ATOMIC_MOVE, REPLACE_EXISTING);
+            pendingInputs = null;
+        } catch (IOException | RuntimeException e) {
+            AfapAgent.log("Cache diagnostics commit skipped " + e);
+            discardInputs();
+        }
+    }
+
+    void discardInputs() {
+        if (pendingInputs == null) return;
+        try { Files.deleteIfExists(pendingInputs); }
+        catch (IOException | RuntimeException e) { AfapAgent.log("Cache diagnostics cleanup skipped " + e); }
+        pendingInputs = null;
     }
 
     private Path staged(String name) throws IOException {
@@ -252,6 +275,7 @@ public final class ProfileStore implements AutoCloseable {
             throw failure;
         }
         stage = null;
+        commitInputs();
         if (previous != null) {
             try { Files.writeString(previous.resolve("reason.txt"), "Rebuilt"); }
             catch (IOException e) { AfapAgent.log("quarantine note skipped " + e); }
@@ -397,6 +421,7 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     @Override public synchronized void close() throws IOException {
+        discardInputs();
         pending.clear();
         additions.clear();
         var lock = writer;
@@ -522,6 +547,10 @@ public final class ProfileStore implements AutoCloseable {
     record Profile(String fingerprint, Path patchLib, Path normals) {}
 
     static Profile profile(AfapConfig config, List<String> flags) throws IOException {
+        return profile(config, flags, new ProfileDiagnostics(config));
+    }
+
+    static Profile profile(AfapConfig config, List<String> flags, ProfileDiagnostics inputs) throws IOException {
         Path core = config.gameDir().resolve("starsector-core");
         Path mods = modsDir(config);
         Path enabledFile = mods.resolve("enabled_mods.json");
@@ -542,26 +571,26 @@ public final class ProfileStore implements AutoCloseable {
             scans.add(scan(dir, 3, cache, generated));
         }
         var digest = sha256();
-        add(digest, FORMAT_VERSION);
+        inputs.add(digest, "snapshot format", FORMAT_VERSION);
         // Older cold snapshots can lack maps written after FR indexed the mods.
-        if (active.graphicsLib() != null) add(digest, "GraphicsLib live normals v1");
-        add(digest, hasDds ? "DDSCache" : "no DDSCache");
-        add(digest, Runtime.version().toString());
+        if (active.graphicsLib() != null) inputs.add(digest, "GraphicsLib", "GraphicsLib live normals v1");
+        inputs.add(digest, "DDSCache", hasDds ? "DDSCache" : "no DDSCache");
+        inputs.add(digest, "Java version", Runtime.version().toString());
         if (active.patchLib() != null) {
-            add(digest, System.getProperty("java.vendor"));
-            add(digest, System.getProperty("java.class.path"));
+            inputs.add(digest, "Java vendor", System.getProperty("java.vendor"));
+            inputs.add(digest, "classpath", System.getProperty("java.class.path"));
             PatchLibBridge.fingerprint(active.patchLib(), digest);
         }
-        add(digest, config.gameDir().toString());
+        inputs.add(digest, "game directory", config.gameDir().toString());
         if (flags == null) flags = List.of(VM.getRuntimeArguments());
         for (String flag : flags) {
             String clean = flag.strip().replace('\\', '/');
             if (ignoredFlag(clean)) continue;
-            add(digest, clean);
+            inputs.add(digest, "JVM arguments", clean);
         }
-        for (Path dir : active.roots()) add(digest, dir.getFileName().toString());
+        for (Path dir : active.roots()) inputs.add(digest, "enabled mods or load order", dir.getFileName().toString());
         try {
-            for (var scan : scans) digest.update(scan.join());
+            for (var scan : scans) inputs.files(digest, scan.join());
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
@@ -609,6 +638,8 @@ public final class ProfileStore implements AutoCloseable {
                 if (id.equals("starsector_prepatcher")) prepatcher = found.get(id).getFirst();
                 if (id.equals("shaderLib")) graphicsLib = found.get(id).getFirst();
             }
+            // Preserve enabledMods order, but enumerate copies of the same mod deterministically.
+            found.get(id).sort(null);
             for (Path dir : found.get(id)) if (!dir.equals(config.modDir())) roots.add(dir);
         }
         return new EnabledMods(roots, patchLib, prepatcher, graphicsLib);
@@ -684,52 +715,81 @@ public final class ProfileStore implements AutoCloseable {
         return scan(root, depth, skip, null);
     }
 
+    // Keep the extension check anchored. A mod can ship real assets like foo.log.json.
+    private static final Pattern LOG_SUFFIX = Pattern.compile(
+            "(?:[._-][0-9]+)*(?:\\.(?:gz|zip|bz2|xz|zst|lz4|lck|lock))?");
+    private static final Set<String> TEXT_LOGS = Set.of("log.txt", "debuglog.txt", "crashlog.txt", "gpu_log.txt");
+
+    private static boolean ignoredFile(Path file, Path base) {
+        String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (name.endsWith(".bak") || name.endsWith(".old") || name.endsWith(".tmp")
+                || name.endsWith(".swp") || name.endsWith("~") || name.contains(".afap-")
+                || name.equals("thumbs.db") || name.equals("desktop.ini") || name.equals(".ds_store"))
+            return true;
+        int log = name.lastIndexOf(".log");
+        if (log >= 0 && LOG_SUFFIX.matcher(name).region(log + 4, name.length()).matches()) return true;
+        if (!TEXT_LOGS.contains(name)) return false;
+        Path parent = file.getParent();
+        return parent.equals(base) || parent.endsWith("bin") || parent.getFileName().toString().equalsIgnoreCase("logs");
+    }
+
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated) {
+        return scan(root, depth, skip, generated, root);
+    }
+
+    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated, Path base) {
         return ForkJoinTask.adapt(() -> {
-            try { return metadata(root, depth, skip, generated); }
+            try { return metadata(root, depth, skip, generated, base); }
             catch (IOException e) { throw new UncheckedIOException(e); }
         }).fork();
     }
 
-    private static byte[] metadata(Path root, int depth, Path skip, Path generated) throws IOException {
-        var bytes = new ByteArrayOutputStream();
-        var out = new DataOutputStream(bytes);
-        out.writeUTF(root.toString());
-        int header = bytes.size();
-        var children = new ArrayList<ForkJoinTask<byte[]>>();
+    private record FileStamp(String name, long size, long modified) {}
+
+    private static byte[] metadata(Path root, int depth, Path skip, Path generated, Path base) throws IOException {
+        var files = new ArrayList<FileStamp>();
+        var children = new TreeMap<String, ForkJoinTask<byte[]>>();
         int prefix = root.toString().length() + 1;
-        // NTFS enumerates names in order. Never open assets to hash their contents.
+        // Sort within each work item, including the recursive walk below the parallelism limit.
+        // Never open assets to hash their contents.
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(generated) || skipDirectory(root, dir, skip)) return FileVisitResult.SKIP_SUBTREE;
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
-                children.add(scan(dir, depth - 1, skip, generated));
+                children.put(dir.getFileName().toString(), scan(dir, depth - 1, skip, generated, base));
                 return FileVisitResult.SKIP_SUBTREE;
             }
 
-            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                if (file.equals(generated)) return FileVisitResult.CONTINUE;
-                String name = file.toString().substring(prefix);
-                String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
-                if (lower.endsWith(".log") || lower.endsWith(".bak") || lower.endsWith(".old")
-                        || lower.endsWith(".tmp") || lower.contains(".afap-") || lower.startsWith("starsector.log.")
-                        || lower.equals("thumbs.db") || lower.equals("desktop.ini") || lower.equals(".ds_store"))
-                    return FileVisitResult.CONTINUE;
-                out.writeUTF(name);
-                out.writeLong(attrs.size());
-                out.writeLong(attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS));
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (!file.equals(generated) && !ignoredFile(file, base)) {
+                    files.add(new FileStamp(file.toString().substring(prefix), attrs.size(),
+                            attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS)));
+                }
                 return FileVisitResult.CONTINUE;
             }
+
+            @Override public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
+                if (error instanceof NoSuchFileException && ignoredFile(file, base)) return FileVisitResult.CONTINUE;
+                throw error;
+            }
         });
-        for (var child : children) out.write(child.join());
-        // Prepatcher creates cache/ alongside bindings.cache after AFAP preflight.
-        // Its otherwise empty parent must hash exactly like an absent directory.
-        if (generated != null && root.equals(generated.getParent()) && bytes.size() == header)
-            return new byte[0];
+        files.sort((a, b) -> a.name().compareTo(b.name()));
+        var bytes = new ByteArrayOutputStream();
+        var out = new DataOutputStream(bytes);
+        out.writeUTF(root.toString());
+        int header = bytes.size();
+        for (var file : files) {
+            out.writeUTF(file.name());
+            out.writeLong(file.size());
+            out.writeLong(file.modified());
+        }
+        for (var child : children.values()) out.write(child.join());
+        // Root presence matters (especially DDSCache). Empty descendants are incidental.
+        if (!root.equals(base) && bytes.size() == header) return new byte[0];
         return bytes.toByteArray();
     }
 
-    private static void add(MessageDigest digest, String value) {
+    static void add(MessageDigest digest, String value) {
         digest.update(value.getBytes(StandardCharsets.UTF_8));
         digest.update((byte) 0);
     }

@@ -43,6 +43,8 @@ The first launch loads normally. AFAP finishes saving the cache in the backgroun
 
 Changes to enabled mods, their files, JVM flags or Java version trigger a rebuild. AFAP reuses unchanged textures and sounds, expensive PNG and OGG decodes, and compiled scripts when compatible.
 
+AFAP 0.4.2 sorts file entries while preserving mod load order. It ignores empty subfolders and common log files, including numbered rotations, compressed logs and lock files. Changes to actual resources inside log folders still count. After upgrading you may see one new capture. Keep your cache.
+
 With GraphicsLib enabled, upgrading from a version older than 0.4.0 rebuilds the snapshot once. Keep your existing normal maps. During capture, AFAP can read newly generated maps that Faster Rendering hasn't indexed yet. Creating the GraphicsLib cache or StarsectorPrepatcher's `cache/bindings.cache` won't trigger another rebuild.
 
 LunaSettings changes apply on the next launch without a rebuild unless the affected mod's settings were read during startup. Starsector's own launcher and gameplay preferences reload every time.
@@ -51,9 +53,13 @@ If a cached snapshot ever fails to load, AFAP automatically discards it and fall
 
 Check `mods\AFAP\afap.log` after launch to see whether AFAP ran `CAPTURE`, `RESTORE`, or fell back to `PASS_THROUGH` (and why).
 
-A successful first launch logs `published`. Check for `RESTORE` and `restored` on the next launch. If the cache keeps rebuilding, save a copy of `afap.log` after each run. Each launch replaces the previous log.
+A successful first launch logs `published`. Check for `RESTORE` and `restored` on the next launch. Each launch appends a dated section to `afap.log`. At 2 MiB AFAP rotates the log and keeps three backups, with `afap.log.1` the newest. For repeated captures, share the log sections covering both launches.
+
+Look for `CAPTURE reason=` to see why AFAP is rebuilding. When the profile changes, AFAP compares it with the most recent successful capture or restore. It reports added, removed and modified paths, size and timestamp changes, and changes to inputs such as JVM options and mod order. The first successful run after upgrading records the comparison data in `cache/last-profile.bin`. Missing or unreadable diagnostics do not invalidate a snapshot.
 
 If AFAP 0.4.0 reports `Unsupported class file major version 72` in `PatchLibPlan.validate`, update AFAP to 0.4.1 or later. AFAP bundles ASM 9.11.1 to read Java 28 classes. Keep your cache and launch again.
+
+AFAP 0.4.2 also addresses a separate error, `Unsupported class file version 72.65535`. It lets AFAP's bundled ASM read and preserve the preview marker within its supported class versions. It does not enable preview features in the JVM or implement new bytecode formats.
 
 With PatchLib 1.1.2, AFAP records classes that PatchLib left unpatched and handlers it could not bind during startup. Look for `PatchLib skipped`, `skippedClasses` and `skippedHandlers` in the capture log. Those patches stay inactive on restore. Check `starsector.log` for the underlying mod errors. A failed replay of a previously applied patch still invalidates the snapshot.
 
@@ -72,7 +78,7 @@ Edit `mods\AFAP\afap.properties` while the game is closed:
 | `cacheDir` | `mods\AFAP\cache` | Custom folder for the snapshot cache (leave blank for default). |
 | `compressionLevel` | `1` | Zstd compression level (`1`–`22`). Level `1` is fastest and recommended. |
 | `forceRebuild` | `false` | Force a fresh cache capture on launch. |
-| `verboseLog` | `false` | Print extra startup timing details in the console/log. |
+| `verboseLog` | `false` | Print extra startup timings and show up to 50 changed paths instead of 10. |
 
 ## Reset and uninstall
 

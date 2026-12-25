@@ -1,11 +1,8 @@
 package io.github.cyrrp.afap;
 
 import java.io.IOException;
-import java.io.PrintStream;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Modifier;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
@@ -28,7 +25,7 @@ public final class AfapAgent {
     private static Set<Class<?>> before;
     private static Image image;
     private static FutureTask<LoaderRegistry> classes;
-    private static PrintStream logFile;
+    private static RollingLog logFile;
     private static volatile boolean showOverlay;
     static volatile RestoreOverlay overlay;
 
@@ -42,11 +39,7 @@ public final class AfapAgent {
     }
 
     private static synchronized void openLog(Path modDir) {
-        try {
-            logFile = new PrintStream(Files.newOutputStream(modDir.resolve("afap.log")), true, StandardCharsets.UTF_8);
-        } catch (IOException ignored) {
-            logFile = null;
-        }
+        logFile = new RollingLog(modDir, 2L << 20);
     }
 
     static synchronized void log(String message) {
@@ -57,7 +50,7 @@ public final class AfapAgent {
 
     private static synchronized void trace(Throwable failure) {
         failure.printStackTrace(System.err);
-        if (logFile != null) failure.printStackTrace(logFile);
+        if (logFile != null) logFile.trace(failure);
     }
 
     static Mode select(AfapConfig config, boolean published) {
@@ -78,16 +71,19 @@ public final class AfapAgent {
             }
             instrumentation = inst;
             LoaderRegistry.enableAccess(inst);
-            var profile = ProfileStore.profile(config, null);
+            var inputs = new ProfileDiagnostics(config);
+            var profile = ProfileStore.profile(config, null, inputs);
             fingerprint = profile.fingerprint();
             store = new ProfileStore(config, fingerprint);
-            mode = select(config, store.published());
+            boolean published = store.published();
+            mode = select(config, published);
             saves = ProfileStore.savesDir(config);
             if (mode == Mode.RESTORE) {
                 var changes = LunaTracker.changes(saves, store.readBlob("luna"));
                 if (changes.isEmpty()) mode = Mode.CAPTURE;
                 else reload = changes.get();
             }
+            store.trackInputs(inputs, mode == Mode.CAPTURE, published);
             // Luna may still turn a published profile into a capture. Only hook the factory after that decision.
             LoaderRegistry.installLambdaCapture(inst, mode == Mode.CAPTURE);
             PatchLibBridge.prepare(profile, inst, store, mode);
@@ -236,6 +232,7 @@ public final class AfapAgent {
             LoaderRegistry.stopRecording();
             PatchLibBridge.verify();
             started = true;
+            store.commitInputs();
             if (progress != null) {
                 progress.restored = System.nanoTime();
                 progress.phase = RestoreOverlay.MENU;
@@ -314,6 +311,7 @@ public final class AfapAgent {
         disable();
         trace(failure);
         if (restore) {
+            target.discardInputs();
             try {
                 target.quarantine(fingerprint, failure.toString());
                 log("quarantined " + fingerprint);

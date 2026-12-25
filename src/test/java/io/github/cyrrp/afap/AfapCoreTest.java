@@ -44,6 +44,8 @@ public final class AfapCoreTest {
             malformedJars(config);
             ddsCache(config);
             profiles(config);
+            profileInputs(fixture(Files.createDirectory(dir.resolve("profile-inputs"))));
+            diagnostics(fixture(Files.createDirectory(dir.resolve("diagnostics"))));
             mediaBatches(config);
             generatedCaches(fixture(Files.createDirectory(dir.resolve("generated"))));
             streamedHeap(config);
@@ -166,6 +168,150 @@ public final class AfapCoreTest {
         System.out.println("PASS DDSCache creation, edits, mtime and removal under custom mods path");
     }
 
+    private static void profileInputs(AfapConfig cfg) throws Exception {
+        Path game = cfg.gameDir(), mod = game.resolve("mods/Demo Mod");
+        Path miko = Files.createDirectories(game.resolve("mikohime"));
+        String original = ProfileStore.fingerprint(cfg, FLAGS);
+        for (Path root : List.of(game.resolve("starsector-core"), miko, mod)) {
+            for (String name : List.of("session.LOG", "miko.log.1", "miko.LOG.2.GZ", "events.log.2026-12-25.zip",
+                    "debug.log-2026-12-25", "debug.log.lck", "debug.log.2.lock", "debug.log.xz", "starsector.log.3",
+                    "afap.log.1", "Log.txt", "logs/DebugLog.txt", "bin/GPU_log.txt", "editor.swp", "settings.json~",
+                    "logs/2026/12/25/a.log", "logs/empty/.DS_Store", "nested/subdir/file.tmp")) {
+                Path file = root.resolve(name);
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, "begin");
+                assert original.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
+                Files.writeString(file, "begin and end");
+                assert original.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
+                Files.delete(file);
+                assert original.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
+            }
+        }
+        for (String path : List.of("logs/settings.json", "logs/a.log.jar", "data/log.txt", "starsector.log.json",
+                "logs/2026/12/25/settings.csv", "logging/full.properties", "asset.zip", "mod.log.1.json")) {
+            Path file = mod.resolve(path);
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, "A");
+            String added = ProfileStore.fingerprint(cfg, FLAGS);
+            assert !original.equals(added) : file;
+            var time = Files.getLastModifiedTime(file);
+            Files.writeString(file, "B");
+            Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(time.toMillis() + 2000));
+            assert !added.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
+            Files.delete(file);
+            assert original.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
+        }
+
+        // Recreate with identical timestamps in reverse order, including below the fork limit.
+        var names = List.of("z.json", "A.json", "mid.json", "b/data/x", "a/data/y",
+                "a/data/deep/sub/z", "a/data/deep/sub/a", "a/data/deep/new/file");
+        var time = java.nio.file.attribute.FileTime.fromMillis(1700000000000L);
+        Path tree = mod.resolve("ordering");
+        String expected = null;
+        for (var order : List.of(names, names.reversed())) {
+            for (String name : order) {
+                Path file = tree.resolve(name);
+                Files.createDirectories(file.getParent());
+                Files.setLastModifiedTime(Files.writeString(file, name), time);
+            }
+            String key = ProfileStore.fingerprint(cfg, FLAGS);
+            if (expected != null) assert expected.equals(key);
+            expected = key;
+            try (var paths = Files.walk(tree)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+        }
+        assert original.equals(ProfileStore.fingerprint(cfg, FLAGS));
+        Path other = Files.createDirectories(game.resolve("mods/Other"));
+        Files.writeString(other.resolve("mod_info.json"), "{\"id\":\"other\"}");
+        Path enabled = game.resolve("mods/enabled_mods.json");
+        Files.writeString(enabled, "{\"enabledMods\":[\"demo\",\"other\"]}");
+        String ordered = ProfileStore.fingerprint(cfg, FLAGS);
+        Files.writeString(enabled, "{\"enabledMods\":[\"other\",\"demo\"]}");
+        assert !ordered.equals(ProfileStore.fingerprint(cfg, FLAGS));
+        System.out.println("PASS rotated logs, empty subtrees, sorted metadata and preserved mod order");
+    }
+
+    private static void diagnostics(AfapConfig cfg) throws Exception {
+        Path game = cfg.gameDir(), mod = game.resolve("mods/Demo Mod");
+        Path baseline = cfg.cacheDir().resolve(ProfileDiagnostics.FILE);
+        var original = System.err;
+        var buffer = new ByteArrayOutputStream();
+        try (var err = new PrintStream(buffer, true, java.nio.charset.StandardCharsets.UTF_8)) {
+            System.setErr(err);
+            var first = new ProfileDiagnostics(cfg);
+            String key = ProfileStore.profile(cfg, FLAGS, first).fingerprint();
+            try (var store = new ProfileStore(cfg, key)) {
+                store.trackInputs(first, true, false);
+                assert !Files.exists(baseline);
+                store.writeBlob("test", new byte[]{1});
+                store.publish();
+                assert Files.isRegularFile(baseline);
+            }
+            assert buffer.toString().contains("No previous profile metadata");
+            byte[] good = Files.readAllBytes(baseline);
+            buffer.reset();
+            var hit = new ProfileDiagnostics(cfg);
+            assert key.equals(ProfileStore.profile(cfg, FLAGS, hit).fingerprint());
+            assert hit.prepare(key, false, true) == null && buffer.size() == 0;
+            Files.writeString(mod.resolve("asset.txt"), "ABC");
+            Files.delete(game.resolve("starsector-core/vmparams"));
+            Files.writeString(Files.createDirectories(mod.resolve("logs/day")).resolve("settings.json"), "new");
+            var next = new ProfileDiagnostics(cfg);
+            String changed = ProfileStore.profile(cfg, List.of("-Dsecret=privateValue"), next).fingerprint();
+            try (var store = new ProfileStore(cfg, changed)) {
+                store.trackInputs(next, true, false);
+                // Interrupted captures must not replace the baseline.
+            }
+            String text = buffer.toString(java.nio.charset.StandardCharsets.UTF_8).replace('\\', '/');
+            assert text.contains("Modified mods/Demo Mod/asset.txt size=1->3 mtimeNs=") : text;
+            assert text.contains("Removed starsector-core/vmparams") : text;
+            assert text.contains("Added mods/Demo Mod/logs/day/settings.json") : text;
+            assert text.contains("JVM arguments") && !text.contains("privateValue") : text;
+            assert Arrays.equals(good, Files.readAllBytes(baseline));
+            buffer.reset();
+            for (int i = 0; i < 65; i++) Files.writeString(mod.resolve("file" + i), "1");
+            var many = new ProfileDiagnostics(cfg);
+            String manyKey = ProfileStore.profile(cfg, FLAGS, many).fingerprint();
+            try (var store = new ProfileStore(cfg, manyKey)) {
+                store.trackInputs(many, true, false);
+            }
+            assert buffer.toString().contains("Additional changes omitted=") : buffer;
+            buffer.reset();
+            Files.write(baseline, new byte[]{1, 2});
+            var recover = new ProfileDiagnostics(cfg);
+            ProfileStore.profile(cfg, FLAGS, recover);
+            try (var store = new ProfileStore(cfg, manyKey)) {
+                store.trackInputs(recover, true, false);
+                store.writeBlob("test", new byte[]{2});
+                store.publish();
+                assert store.published();
+                store.quarantine(manyKey, "test");
+                var again = new ProfileDiagnostics(cfg);
+                ProfileStore.profile(cfg, FLAGS, again);
+                store.trackInputs(again, true, false);
+            }
+            assert buffer.toString().contains("Cache comparison skipped") : buffer;
+            assert buffer.toString().contains("matching snapshot quarantined") : buffer;
+            assert buffer.toString().contains("Same profile") : buffer;
+            Files.delete(baseline);
+            var previous = new ProfileDiagnostics(cfg);
+            ProfileStore.profile(cfg, FLAGS, previous);
+            try (var store = new ProfileStore(cfg, manyKey)) {
+                store.trackInputs(previous, false, true);
+                assert !Files.exists(baseline);
+                store.commitInputs();
+                assert Files.isRegularFile(baseline);
+            }
+        } finally {
+            System.setErr(original);
+        }
+        try (var files = Files.newDirectoryStream(cfg.cacheDir(), ".afap-inputs-*")) {
+            assert !files.iterator().hasNext();
+        }
+        System.out.println("PASS cache diagnostics, bounded changes, rollback, corruption, quarantine and restore");
+    }
+
     private static void profiles(AfapConfig config) throws Exception {
         Files.createDirectories(config.gameDir().resolve("mikohime/windows"));
         String fingerprint = ProfileStore.fingerprint(config, FLAGS);
@@ -177,6 +323,7 @@ public final class AfapCoreTest {
                 "-Djdk.xml.maxElementDepth=0", "-javaagent:../mods/AFAP/agent/AFAPAgent.jar",
                 "-javaagent:fr.jar", "-javaagent:prepatcher.jar")));
         for (String ignored : List.of("mods/AFAP/afap.properties", "Miko_Simple.txt",
+                "mods/Demo Mod/afap.log.1", "mods/Demo Mod/afap.log.2", "mods/Demo Mod/afap.log.3",
                 "starsector-core/fr.vmparams.afap-install-1")) {
             Files.writeString(config.gameDir().resolve(ignored), " ", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             assert fingerprint.equals(ProfileStore.fingerprint(config, FLAGS)) : ignored;
