@@ -8,7 +8,7 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 
 - Windows x64
 - **Java 27 or 28 x64** — recommended to install via [Mikohime's Unofficial Java 28 Configurator](https://github.com/GaiusCassiusL/Starsector_Mikohime-Unofficial-Java28-Configurator/)
-- Modern **Faster Rendering** (`fr.jar` loaded as `-javaagent:fr.jar`)
+- Modern **Fast Rendering** (`fr.jar` loaded as `-javaagent:fr.jar`)
 
 ## Installation
 
