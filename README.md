@@ -61,6 +61,8 @@ If AFAP 0.4.0 reports `Unsupported class file major version 72` in `PatchLibPlan
 
 AFAP 0.4.2 also addresses a separate error, `Unsupported class file version 72.65535`. It lets AFAP's bundled ASM read and preserve the preview marker within its supported class versions. It does not enable preview features in the JVM or implement new bytecode formats.
 
+Starting with AFAP 0.4.3, `Static field fallback` in the log means AFAP found a missing field type while scanning a mod class. AFAP can still cache the static fields if the snapshot never needs the missing type. This lets capture proceed with Peerless Skills 0.1.1 on RC10. The mod's HUD may still fail. Check `starsector.log` for the underlying error.
+
 With PatchLib 1.1.2, AFAP records classes that PatchLib left unpatched and handlers it could not bind during startup. Look for `PatchLib skipped`, `skippedClasses` and `skippedHandlers` in the capture log. Those patches stay inactive on restore. Check `starsector.log` for the underlying mod errors. A failed replay of a previously applied patch still invalidates the snapshot.
 
 ## Memory during capture

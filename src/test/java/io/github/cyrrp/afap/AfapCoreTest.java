@@ -65,6 +65,7 @@ public final class AfapCoreTest {
             shaders();
             lazyTextures(config);
             handles(config);
+            missingFieldTypes(config);
             heap(config);
             System.out.println("PASS all AFAP core tests");
         } finally {
@@ -1169,6 +1170,84 @@ public final class AfapCoreTest {
         assert element.get(array, 0).equals("after") && array[0].equals("after");
         cachedHandles = null;
         System.out.println("PASS heap private Accessor, all 9 direct kinds, special dispatch, varargs/fixed, MethodType and VarHandles");
+    }
+
+    public static final class OptionalUi {}
+    public static final class Hud {
+        private OptionalUi ui;
+        private static final int[] colors = {1};
+        private static long count;
+        private static Object current;
+    }
+    public static final class MissingStatic {
+        private static OptionalUi ui;
+    }
+
+    // Load only the HUD class, leaving its optional dependency outside the mod loader.
+    private static Class<?> isolated(Class<?> source, ClassLoader mod) throws Exception {
+        String name = source.getName();
+        try (var in = GAME.getResourceAsStream(name.replace('.', '/') + ".class")) {
+            var type = new LoaderRegistry(GAME).defineOrLoad(mod, name, Objects.requireNonNull(in).readAllBytes(), null);
+            return Class.forName(type.getName(), true, mod);
+        }
+    }
+
+    private static void missingFieldTypes(AfapConfig config) throws Throwable {
+        var lookup = LoaderRegistry.trustedLookup();
+        try (var mod = new URLClassLoader(new URL[0], ClassLoader.getPlatformClassLoader())) {
+            Class<?> hud = isolated(Hud.class, mod);
+            try {
+                hud.getDeclaredFields();
+                throw new AssertionError("Expected missing instance type");
+            } catch (NoClassDefFoundError expected) { assert expected.getMessage().contains("OptionalUi"); }
+            int[] colors = (int[]) lookup.findStaticGetter(hud, "colors", int[].class).invoke();
+            colors[0] = 123;
+            lookup.findStaticSetter(hud, "count", long.class).invoke(12345678901L);
+            var current = lookup.findStaticSetter(hud, "current", Object.class);
+            current.invoke(colors);
+            try (var store = new ProfileStore(config, "missing-instance-type")) {
+                HeapSnapshot.capture(store, Set.of(hud), Set.of());
+                store.publish();
+                assert HeapSnapshot.frozen(store).contains(hud.getName().replace('.', '/'));
+                var registry = LoaderRegistry.restore(store, GAME);
+                var restored = registry.restoredClass(hud.getName());
+                assert restored != hud;
+                assert lookup.findStaticGetter(restored, "colors", int[].class).invoke() == null;
+                HeapSnapshot.restore(store.readBlob("heap"), registry);
+                int[] copy = (int[]) lookup.findStaticGetter(restored, "colors", int[].class).invoke();
+                assert copy != colors && copy[0] == 123;
+                assert lookup.findStaticGetter(restored, "current", Object.class).invoke() == copy;
+                assert (long) lookup.findStaticGetter(restored, "count", long.class).invoke() == 12345678901L;
+            }
+            try (var store = new ProfileStore(config, "missing-live-type")) {
+                HeapSnapshot.capture(store, Set.of(hud), Set.of(hud));
+                store.publish();
+                assert HeapSnapshot.frozen(store).isEmpty();
+                var registry = LoaderRegistry.restore(store, GAME);
+                var restored = registry.restoredClass(hud.getName());
+                var get = lookup.findStaticGetter(restored, "colors", int[].class);
+                assert ((int[]) get.invoke())[0] == 1;
+                HeapSnapshot.restore(store.readBlob("heap"), registry);
+                assert ((int[]) get.invoke())[0] == 123;
+            }
+            current.invoke(hud.getConstructor().newInstance());
+            try (var store = new ProfileStore(config, "missing-reachable-type")) {
+                try {
+                    HeapSnapshot.capture(store, Set.of(hud), Set.of());
+                    throw new AssertionError("Incomplete reachable object accepted");
+                } catch (NoClassDefFoundError expected) { assert expected.getMessage().contains("OptionalUi"); }
+                assert !store.published();
+            }
+            Class<?> broken = isolated(MissingStatic.class, mod);
+            try (var store = new ProfileStore(config, "missing-static-type")) {
+                try {
+                    HeapSnapshot.capture(store, Set.of(broken), Set.of());
+                    throw new AssertionError("Missing static type accepted");
+                } catch (ClassNotFoundException expected) { assert expected.getMessage().contains("OptionalUi"); }
+                assert !store.published();
+            }
+        }
+        System.out.println("PASS missing instance type, static identity and required field checks");
     }
 
     private static void heap(AfapConfig config) throws Exception {

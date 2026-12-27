@@ -121,7 +121,7 @@ final class BytecodeHooks implements ClassFileTransformer {
     }
 
     // Delegate directly to ClassWriter so ASM can copy each unchanged method from the reader.
-    private static byte[] freezeOnly(ClassReader reader) {
+    static byte[] freezeOnly(ClassReader reader) {
         var writer = new ClassWriter(reader, 0);
         var visitor = new ClassVisitor(ASM9, writer) {
             boolean changed;

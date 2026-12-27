@@ -88,6 +88,13 @@ public final class LoaderRegistry {
         }
     }
 
+    static byte[] definition(Class<?> type) {
+        synchronized (definitions) {
+            var classes = definitions.get(type.getClassLoader());
+            return classes == null ? null : classes.get(type.getName());
+        }
+    }
+
     static void stopRecording() {
         if (!recording) return;
         synchronized (definitions) {
@@ -233,6 +240,10 @@ public final class LoaderRegistry {
     }
 
     public void capture(ProfileStore store) throws IOException, ReflectiveOperationException {
+        capture(store, Map.of());
+    }
+
+    void capture(ProfileStore store, Map<Class<?>, byte[]> prepared) throws IOException, ReflectiveOperationException {
         var pool = new Bytecode();
         var body = new ByteArrayOutputStream();
         var out = new DataOutputStream(body);
@@ -282,10 +293,8 @@ public final class LoaderRegistry {
             }
             out.writeUTF(type.getName());
             out.writeInt(loaderId(type.getClassLoader()));
-            synchronized (definitions) {
-                var classes = definitions.get(type.getClassLoader());
-                out.writeInt(pool.intern(classes == null ? null : classes.get(type.getName())));
-            }
+            byte[] code = prepared.get(type);
+            out.writeInt(pool.intern(code == null ? definition(type) : code));
             CodeSource source = type.getProtectionDomain().getCodeSource();
             out.writeUTF(source == null || source.getLocation() == null ? "" : source.getLocation().toExternalForm());
         }

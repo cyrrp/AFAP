@@ -1,9 +1,13 @@
 package io.github.cyrrp.afap;
 
 import jdk.internal.misc.Unsafe;
+import org.objectweb.asm.ClassReader;
 
 import java.io.*;
+import java.lang.classfile.ClassFile;
 import java.lang.instrument.Instrumentation;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
 import java.lang.ref.*;
 import java.lang.reflect.*;
 import java.net.URLClassLoader;
@@ -63,9 +67,9 @@ public final class HeapSnapshot {
                 || loader.endsWith("ScriptClassLoader") || loader.endsWith("CoreLoader");
     }
 
-    private static boolean keep(Field field) {
-        if (field.getType().isPrimitive()) return false;
-        Object value = U.getReference(U.staticFieldBase(field), U.staticFieldOffset(field));
+    private static boolean keep(Slot field) {
+        if (field.type.isPrimitive()) return false;
+        Object value = U.getReference(field.base, field.offset);
         return switch (value) {
             case null -> false;
             case Thread t -> t != Thread.currentThread();
@@ -77,36 +81,52 @@ public final class HeapSnapshot {
 
     static void capture(ProfileStore store, Instrumentation instrumentation, Set<Class<?>> before)
             throws IOException, ReflectiveOperationException {
-        var roots = new ArrayList<Field>();
-        roots.add(GpuSnapshot.textureRoot());
+        capture(store, initialized(instrumentation), before);
+    }
+
+    static void capture(ProfileStore store, Set<Class<?>> initialized, Set<Class<?>> before)
+            throws IOException, ReflectiveOperationException {
+        var roots = new ArrayList<Slot>();
+        roots.add(Slot.of(GpuSnapshot.textureRoot(), true));
         var frozen = new HashSet<Class<?>>();
+        var prepared = new HashMap<Class<?>, byte[]>();
         int kept = 0, reinit = 0;
-        for (Class<?> type : initialized(instrumentation)) {
+        for (Class<?> type : initialized) {
             boolean live = before.contains(type) || type.getName().startsWith("com.genir.renderer.");
             if (live && Enum.class.isAssignableFrom(type)) continue;
-            var fields = Arrays.stream(type.getDeclaredFields()).filter(f -> Modifier.isStatic(f.getModifiers())).toList();
-            if (fields.stream().anyMatch(f -> f.getType().getName().startsWith("java.lang.invoke."))) {
+            var statics = staticFields(type);
+            var fields = statics.slots;
+            if (fields.stream().anyMatch(f -> f.type.getName().startsWith("java.lang.invoke."))) {
                 reinit++;
                 continue;
             }
             if (fields.stream().anyMatch(HeapSnapshot::keep)) live = true;
-            if (!live) frozen.add(type);
-            for (Field field : fields) {
+            if (!live) {
+                frozen.add(type);
+                // Transforming at defineClass can trigger verification of unrelated method
+                // bodies with missing dependencies. Store the frozen copy in this snapshot.
+                if (statics.definition != null) {
+                    byte[] code = BytecodeHooks.freezeOnly(new ClassReader(statics.definition));
+                    if (code != null) prepared.put(type, code);
+                }
+            }
+            for (Slot field : fields) {
                 if (keep(field)) {
                     kept++;
                     continue;
                 }
-                if (live && Modifier.isFinal(field.getModifiers())
-                        && (field.getType().isPrimitive() || field.getType() == String.class)) continue;
+                if (live && Modifier.isFinal(field.modifiers)
+                        && (field.type.isPrimitive() || field.type == String.class)) continue;
                 roots.add(field);
             }
         }
         var registry = new LoaderRegistry(ClassLoader.getSystemClassLoader());
         PatchLibBridge.registerLoaders(registry);
+        prepared.keySet().forEach(registry::classId);
         var writer = new Writer(registry, frozen);
-        store.writeBlob("heap", out -> writer.encode(out, roots.toArray(Field[]::new)));
+        store.writeBlob("heap", out -> writer.encode(out, roots));
         PatchLibBridge.capture(store, registry, writer.ids);
-        registry.capture(store);
+        registry.capture(store, prepared);
         var names = frozen.stream().map(c -> c.getName().replace('.', '/')).sorted().toList();
         store.writeBlob("frozen", String.join("\n", names).getBytes(StandardCharsets.UTF_8));
         // There is no null/omit encoding. Any unsupported reachable object aborts publication.
@@ -126,7 +146,9 @@ public final class HeapSnapshot {
     public static void capture(ProfileStore store, LoaderRegistry registry, Field... roots)
             throws IOException, ReflectiveOperationException {
         var writer = new Writer(registry, Set.of());
-        store.writeBlob("heap", out -> writer.encode(out, roots));
+        var slots = new ArrayList<Slot>(roots.length);
+        for (Field field : roots) slots.add(Slot.of(field, true));
+        store.writeBlob("heap", out -> writer.encode(out, slots));
         registry.capture(store);
     }
 
@@ -148,45 +170,119 @@ public final class HeapSnapshot {
         if (in.available() != 0) throw new IOException("Unexpected trailing data");
     }
 
+    private record StaticFields(List<Slot> slots, byte[] definition) {}
+
+    private static StaticFields staticFields(Class<?> owner) throws IOException, ReflectiveOperationException {
+        var slots = new ArrayList<Slot>();
+        Field[] fields;
+        try {
+            fields = owner.getDeclaredFields();
+        } catch (NoClassDefFoundError missing) {
+            // Reflection resolves instance descriptors too. Use only the definition recorded for
+            // this loader, never a resource which might belong to another copy of the mod.
+            byte[] bytes = LoaderRegistry.definition(owner);
+            if (bytes == null) throw missing;
+            var model = ClassFile.of().parse(bytes);
+            if (!model.thisClass().asInternalName().equals(owner.getName().replace('.', '/'))) throw missing;
+            var lookup = LoaderRegistry.trustedLookup().in(owner);
+            for (var field : model.fields()) {
+                if (!Modifier.isStatic(field.flags().flagsMask())) continue;
+                Class<?> type = field.fieldTypeSymbol().resolveConstantDesc(lookup);
+                slots.add(Slot.link(owner, field.fieldName().stringValue(), type));
+            }
+            AfapAgent.log("Static field fallback " + owner.getName() + " statics=" + slots.size()
+                    + " missing=" + missing.getMessage());
+            return new StaticFields(slots, bytes);
+        }
+        for (Field field : fields) {
+            if (Modifier.isStatic(field.getModifiers())) slots.add(Slot.of(field, true));
+        }
+        return new StaticFields(slots, null);
+    }
+
     // Offsets always come from the running VM, never the file. Compare the complete
     // declaration, including shadowed fields and defining loaders, before allocation.
-    private record Slot(Field field, long offset, Object base, char kind) {
+    private record Slot(Class<?> owner, String name, Class<?> type, int modifiers, long offset, Object base, char kind) {
+        private Slot(Class<?> owner, String name, Class<?> type, int modifiers, long offset, Object base) {
+            this(owner, name, type, modifiers, offset, base, type.isPrimitive() ? type.descriptorString().charAt(0) : 'L');
+        }
+
+        @Override public String toString() { return owner.getName() + "." + name; }
+
+        static Slot restored(Class<?> owner, String name, Class<?> type) throws IOException, ReflectiveOperationException {
+            Field[] fields;
+            try {
+                fields = owner.getDeclaredFields();
+            } catch (NoClassDefFoundError missing) {
+                return link(owner, name, type);
+            }
+            for (Field field : fields) {
+                if (field.getName().equals(name) && field.getType() == type) return of(field, true);
+            }
+            throw new NoSuchFieldException(owner.getName() + "." + name);
+        }
+
+        // Resolve just this static through the VM. Never derive an Unsafe offset from classfile order.
+        static Slot link(Class<?> owner, String name, Class<?> type) throws IOException, ReflectiveOperationException {
+            var lookup = LoaderRegistry.trustedLookup();
+            var getter = lookup.findStaticGetter(owner, name, type);
+            var info = lookup.revealDirect(getter);
+            if (info.getDeclaringClass() != owner || getter.type().returnType() != type)
+                throw new IOException("Changed static " + owner.getName() + "." + name);
+            U.ensureClassInitialized(owner);
+            Class<?> member = Class.forName("java.lang.invoke.MemberName");
+            Class<?> natives = Class.forName("java.lang.invoke.MethodHandleNatives");
+            var resolve = lookup.findVirtual(MethodHandle.class, "internalMemberName", MethodType.methodType(member));
+            var base = lookup.findStatic(natives, "staticFieldBase", MethodType.methodType(Object.class, member));
+            var offset = lookup.findStatic(natives, "staticFieldOffset", MethodType.methodType(long.class, member));
+            try {
+                Object field = resolve.invoke(getter);
+                Object target = base.invoke(field);
+                long address = (long) offset.invoke(field);
+                if (target != owner || address < 0) throw new IOException("Invalid static " + owner.getName() + "." + name);
+                return new Slot(owner, name, type, info.getModifiers(), address, target);
+            } catch (Error error) {
+                throw error;
+            } catch (Throwable failure) {
+                throw new IOException("Cannot link " + owner.getName() + "." + name, failure);
+            }
+        }
+
         static Slot of(Field field, boolean root) throws IOException {
             if (Modifier.isStatic(field.getModifiers()) != root) throw new IOException("Wrong scope " + field);
             if (root) U.ensureClassInitialized(field.getDeclaringClass());
             long offset = root ? U.staticFieldOffset(field) : U.objectFieldOffset(field);
             if (offset < 0) throw new IOException("Invalid offset " + field);
-            Class<?> type = field.getType();
-            return new Slot(field, offset, root ? U.staticFieldBase(field) : null,
-                    type.isPrimitive() ? type.descriptorString().charAt(0) : 'L');
+            return new Slot(field.getDeclaringClass(), field.getName(), field.getType(), field.getModifiers(),
+                    offset, root ? U.staticFieldBase(field) : null);
         }
 
         void describe(DataOutputStream out, LoaderRegistry registry) throws IOException {
-            out.writeInt(registry.classId(field.getDeclaringClass()));
-            out.writeUTF(field.getName());
-            out.writeInt(registry.classId(field.getType()));
+            out.writeInt(registry.classId(owner));
+            out.writeUTF(name);
+            out.writeInt(registry.classId(type));
             out.writeByte(kind);
         }
 
         void validate(DataInputStream in, LoaderRegistry registry) throws IOException {
-            if (registry.resolveClass(in.readInt()) != field.getDeclaringClass()
-                    || !in.readUTF().equals(field.getName()) || registry.resolveClass(in.readInt()) != field.getType()
-                    || in.readByte() != kind) throw new IOException("Schema mismatch at " + field);
+            if (registry.resolveClass(in.readInt()) != owner
+                    || !in.readUTF().equals(name) || registry.resolveClass(in.readInt()) != type
+                    || in.readByte() != kind) throw new IOException("Schema mismatch at " + this);
         }
 
         void write(DataOutputStream out, Object target, Writer graph) throws IOException {
             switch (kind) {
                 case 'L' -> {
                     // FR creates its file loader on a temporary startup thread.
-                    boolean main = field.getName().equals("mainThread") && field.getType() == Thread.class
-                            && field.getDeclaringClass().getName().equals("com.fs.util.C");
+                    boolean main = name.equals("mainThread") && type == Thread.class
+                            && owner.getName().equals("com.fs.util.C");
                     out.writeInt(graph.id(main ? Thread.currentThread() : U.getReference(target, offset)));
                 }
                 case 'Z', 'B' -> out.writeByte(U.getByte(target, offset));
                 case 'S', 'C' -> out.writeShort(U.getShort(target, offset));
                 case 'I', 'F' -> out.writeInt(U.getInt(target, offset));
                 case 'J', 'D' -> out.writeLong(U.getLong(target, offset));
-                default -> throw new IOException("Unknown field " + field);
+                default -> throw new IOException("Unknown field " + this);
             }
         }
 
@@ -194,15 +290,15 @@ public final class HeapSnapshot {
             return switch (kind) {
                 case 'L' -> {
                     Object value = graph.object(in.readInt());
-                    if (value != null && !field.getType().isInstance(value))
-                        throw new IOException("Incompatible reference at " + field);
+                    if (value != null && !type.isInstance(value))
+                        throw new IOException("Incompatible reference at " + this);
                     yield value;
                 }
                 case 'Z', 'B' -> in.readByte();
                 case 'S', 'C' -> in.readShort();
                 case 'I', 'F' -> in.readInt();
                 case 'J', 'D' -> in.readLong();
-                default -> throw new IOException("Unknown field " + field);
+                default -> throw new IOException("Unknown field " + this);
             };
         }
 
@@ -233,8 +329,8 @@ public final class HeapSnapshot {
                 fields.add(Slot.of(field, false));
             }
         }
-        fields.sort(Comparator.comparing((Slot s) -> s.field.getDeclaringClass().getName())
-                .thenComparing(s -> s.field.getName()));
+        fields.sort(Comparator.comparing((Slot s) -> s.owner.getName())
+                .thenComparing(s -> s.name));
         return fields.toArray(Slot[]::new);
     }
 
@@ -277,8 +373,8 @@ public final class HeapSnapshot {
                     if (slots.length == 0) continue;
                     loaderLayouts.put(type, slots);
                     for (var slot : slots) {
-                        registry.classId(slot.field.getDeclaringClass());
-                        registry.classId(slot.field.getType());
+                        registry.classId(slot.owner);
+                        registry.classId(slot.type);
                     }
                 }
                 customLoaders.add(id);
@@ -295,18 +391,15 @@ public final class HeapSnapshot {
             return next;
         }
 
-        void encode(DataOutputStream bytes, Field[] roots) throws IOException, ReflectiveOperationException {
+        void encode(DataOutputStream bytes, List<Slot> roots) throws IOException, ReflectiveOperationException {
             var footer = new ByteArrayOutputStream();
             var meta = new DataOutputStream(footer);
             meta.writeInt(MAGIC);
-            meta.writeInt(roots.length);
-            for (Field field : roots) Slot.of(field, true).describe(meta, registry);
+            meta.writeInt(roots.size());
+            for (Slot slot : roots) slot.describe(meta, registry);
             var values = new ByteArrayOutputStream();
             var rootValues = new DataOutputStream(values);
-            for (Field field : roots) {
-                Slot slot = Slot.of(field, true);
-                slot.write(rootValues, slot.base, this);
-            }
+            for (Slot slot : roots) slot.write(rootValues, slot.base, this);
 
             // DataOutputStream counts uncompressed bytes, including each chunk's field stream.
             var body = new ByteArrayOutputStream();
@@ -390,8 +483,8 @@ public final class HeapSnapshot {
                     slots = layout(type);
                     layouts.put(type, slots);
                     for (var slot : slots) {
-                        registry.classId(slot.field.getDeclaringClass());
-                        registry.classId(slot.field.getType());
+                        registry.classId(slot.owner);
+                        registry.classId(slot.type);
                     }
                 }
                 out.writeInt(registry.classId(type));
@@ -459,10 +552,8 @@ public final class HeapSnapshot {
                 Class<?> owner = registry.resolveClass(in.readInt());
                 String name = in.readUTF();
                 Class<?> type = registry.resolveClass(in.readInt());
-                Field field = Arrays.stream(owner.getDeclaredFields())
-                        .filter(f -> f.getName().equals(name) && f.getType() == type).findFirst().orElseThrow();
-                statics[i] = Slot.of(field, true);
-                if (in.readByte() != statics[i].kind) throw new IOException("Changed static " + field);
+                statics[i] = Slot.restored(owner, name, type);
+                if (in.readByte() != statics[i].kind) throw new IOException("Changed static " + statics[i]);
             }
             int count = in.readInt();
             for (int i = 0; i < count; i++) {
