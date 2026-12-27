@@ -5,6 +5,7 @@ import org.objectweb.asm.ClassReader;
 
 import java.io.*;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
 import java.lang.instrument.Instrumentation;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
@@ -15,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
@@ -139,8 +141,13 @@ public final class HeapSnapshot {
         return Set.copyOf(new String(store.readBlob("frozen"), StandardCharsets.UTF_8).lines().toList());
     }
 
-    static void restore(byte[] data, LoaderRegistry registry) throws IOException, ReflectiveOperationException {
-        new Reader(registry, data).restore(null);
+    static List<FutureTask<?>> restore(byte[] data, LoaderRegistry registry) throws IOException, ReflectiveOperationException {
+        return new Reader(registry, data).restore(null);
+    }
+
+    static void startVersionChecks(List<FutureTask<?>> checks) {
+        for (var check : checks) Thread.ofPlatform().daemon().name("Thread-VC-Main").start(check);
+        if (!checks.isEmpty()) AfapAgent.log("Restarted background version checks=" + checks.size());
     }
 
     public static void capture(ProfileStore store, LoaderRegistry registry, Field... roots)
@@ -155,7 +162,7 @@ public final class HeapSnapshot {
     public static void restore(ProfileStore store, LoaderRegistry registry, Field... roots)
             throws IOException, ReflectiveOperationException {
         try {
-            new Reader(registry, store.readBlob("heap")).restore(roots);
+            startVersionChecks(new Reader(registry, store.readBlob("heap")).restore(roots));
         } catch (IndexOutOfBoundsException | IllegalArgumentException | NegativeArraySizeException e) {
             throw new IOException("Invalid snapshot", e);
         }
@@ -172,18 +179,22 @@ public final class HeapSnapshot {
 
     private record StaticFields(List<Slot> slots, byte[] definition) {}
 
+    // Never use a classpath resource here. It might belong to another copy of the mod.
+    static ClassModel recordedModel(Class<?> owner, NoClassDefFoundError missing) {
+        byte[] bytes = LoaderRegistry.definition(owner);
+        if (bytes == null) throw missing;
+        var model = ClassFile.of().parse(bytes);
+        if (!model.thisClass().asInternalName().equals(owner.getName().replace('.', '/'))) throw missing;
+        return model;
+    }
+
     private static StaticFields staticFields(Class<?> owner) throws IOException, ReflectiveOperationException {
         var slots = new ArrayList<Slot>();
         Field[] fields;
         try {
             fields = owner.getDeclaredFields();
         } catch (NoClassDefFoundError missing) {
-            // Reflection resolves instance descriptors too. Use only the definition recorded for
-            // this loader, never a resource which might belong to another copy of the mod.
-            byte[] bytes = LoaderRegistry.definition(owner);
-            if (bytes == null) throw missing;
-            var model = ClassFile.of().parse(bytes);
-            if (!model.thisClass().asInternalName().equals(owner.getName().replace('.', '/'))) throw missing;
+            var model = recordedModel(owner, missing);
             var lookup = LoaderRegistry.trustedLookup().in(owner);
             for (var field : model.fields()) {
                 if (!Modifier.isStatic(field.flags().flagsMask())) continue;
@@ -192,7 +203,7 @@ public final class HeapSnapshot {
             }
             AfapAgent.log("Static field fallback " + owner.getName() + " statics=" + slots.size()
                     + " missing=" + missing.getMessage());
-            return new StaticFields(slots, bytes);
+            return new StaticFields(slots, LoaderRegistry.definition(owner));
         }
         for (Field field : fields) {
             if (Modifier.isStatic(field.getModifiers())) slots.add(Slot.of(field, true));
@@ -272,6 +283,11 @@ public final class HeapSnapshot {
 
         void write(DataOutputStream out, Object target, Writer graph) throws IOException {
             switch (kind) {
+                case 'N' -> {
+                    if (U.getReference(target, offset) != null)
+                        throw new IOException("Non-null field with missing type " + this);
+                    out.writeInt(0);
+                }
                 case 'L' -> {
                     // FR creates its file loader on a temporary startup thread.
                     boolean main = name.equals("mainThread") && type == Thread.class
@@ -288,6 +304,10 @@ public final class HeapSnapshot {
 
         Object read(DataInputStream in, Reader graph) throws IOException {
             return switch (kind) {
+                case 'N' -> {
+                    if (in.readInt() != 0) throw new IOException("Expected null at " + this);
+                    yield null;
+                }
                 case 'L' -> {
                     Object value = graph.object(in.readInt());
                     if (value != null && !type.isInstance(value))
@@ -304,6 +324,7 @@ public final class HeapSnapshot {
 
         void set(Object target, Object value) {
             switch (kind) {
+                case 'N' -> { /* Freshly allocated objects already have a null reference. */ }
                 case 'L' -> U.putReference(target, offset, value);
                 case 'Z', 'B' -> U.putByte(target, offset, (byte) value);
                 case 'S', 'C' -> U.putShort(target, offset, (short) value);
@@ -314,14 +335,22 @@ public final class HeapSnapshot {
         }
     }
 
-    private static Slot[] layout(Class<?> type) throws IOException {
+    private static Slot[] layout(Class<?> type) throws IOException, ReflectiveOperationException {
         return layout(type, null);
     }
 
-    private static Slot[] layout(Class<?> type, Class<?> stop) throws IOException {
+    private static Slot[] layout(Class<?> type, Class<?> stop) throws IOException, ReflectiveOperationException {
         List<Slot> fields = new ArrayList<>();
         for (Class<?> owner = type; owner != null && owner != stop; owner = owner.getSuperclass()) {
-            for (Field field : owner.getDeclaredFields()) {
+            Field[] declared;
+            try {
+                declared = owner.getDeclaredFields();
+            } catch (NoClassDefFoundError missing) {
+                if (stop != null) throw missing; // Custom loader objects are not freshly allocated here.
+                instanceFields(owner, missing, fields);
+                continue;
+            }
+            for (Field field : declared) {
                 if (Modifier.isStatic(field.getModifiers())) continue;
                 // The VM-wide bundle cache belongs to the new process. keySet is a LazyConstant.
                 if (owner == ResourceBundle.class && field.getName().equals("cacheKey")) continue;
@@ -332,6 +361,41 @@ public final class HeapSnapshot {
         fields.sort(Comparator.comparing((Slot s) -> s.owner.getName())
                 .thenComparing(s -> s.name));
         return fields.toArray(Slot[]::new);
+    }
+
+    private static void instanceFields(Class<?> owner, NoClassDefFoundError missing, List<Slot> slots)
+            throws IOException, ReflectiveOperationException {
+        var model = recordedModel(owner, missing);
+        var names = new HashSet<String>();
+        // The VM's offset lookup takes a name only, whereas JVM bytecode allows
+        // several fields with the same name and different descriptors.
+        for (var field : model.fields()) {
+            if (!names.add(field.fieldName().stringValue())) throw missing;
+        }
+        var lookup = LoaderRegistry.trustedLookup().in(owner);
+        for (var field : model.fields()) {
+            int modifiers = field.flags().flagsMask();
+            if (Modifier.isStatic(modifiers)) continue;
+            String name = field.fieldName().stringValue();
+            long offset = U.objectFieldOffset(owner, name);
+            if (offset < 0) throw new IOException("Invalid offset " + owner.getName() + "." + name);
+            Class<?> type;
+            try {
+                type = field.fieldTypeSymbol().resolveConstantDesc(lookup);
+            } catch (ClassNotFoundException absent) {
+                String descriptor = field.fieldType().stringValue();
+                if (!descriptor.startsWith("L") && !descriptor.startsWith("[")) throw absent;
+                // Include the unresolved descriptor in the schema. Every instance
+                // must independently prove that this field contains no object.
+                var slot = new Slot(owner, name + ":" + descriptor, Object.class, modifiers, offset, null, 'N');
+                slots.add(slot);
+                AfapAgent.log("Instance field fallback " + slot + " requires null");
+                continue;
+            }
+            if (lookup.revealDirect(lookup.findGetter(owner, name, type)).getDeclaringClass() != owner)
+                throw new IOException("Changed field " + owner.getName() + "." + name);
+            slots.add(new Slot(owner, name, type, modifiers, offset, null));
+        }
     }
 
     private static final class Writer {
@@ -360,7 +424,7 @@ public final class HeapSnapshot {
             ids.put(null, 0);
         }
 
-        private void drainLoaders() throws IOException {
+        private void drainLoaders() throws IOException, ReflectiveOperationException {
             while (scannedLoaders < registry.loaderCount()) {
                 int id = scannedLoaders++;
                 ClassLoader loader = registry.loader(id);
@@ -517,6 +581,7 @@ public final class HeapSnapshot {
         final byte[] data;
         final Map<Class<?>, Slot[]> layouts = new IdentityHashMap<>();
         final List<Integer> references = Collections.synchronizedList(new ArrayList<>());
+        final List<Integer> checks = Collections.synchronizedList(new ArrayList<>());
         final List<Runnable> completions = Collections.synchronizedList(new ArrayList<>());
         final List<HashMap<?, ?>> inheritedMaps = Collections.synchronizedList(new ArrayList<>());
         final Thread main = Thread.currentThread();
@@ -534,7 +599,7 @@ public final class HeapSnapshot {
             return graph[id];
         }
 
-        void restore(Field[] roots) throws IOException, ReflectiveOperationException {
+        List<FutureTask<?>> restore(Field[] roots) throws IOException, ReflectiveOperationException {
             int end = data.length - 4;
             int footer = ByteBuffer.wrap(data).getInt(end);
             var in = input(data, footer, end);
@@ -591,6 +656,14 @@ public final class HeapSnapshot {
             }
             if (offsets[0] != 0 || offsets[chunks * 2] != footer) throw new IOException("Bad heap bounds");
             parallel(chunks, true);
+            // Install the future identity before resolving references. Don't run
+            // mod code until its fields, static roots and startup hooks are ready.
+            var pending = new ArrayList<FutureTask<?>>();
+            for (int id : checks) {
+                var check = ((SemanticCodecs.PendingCheck) graph[id]).resolve(graph);
+                graph[id] = check;
+                pending.add(check);
+            }
             for (int id : references) SemanticCodecs.PendingReference.resolve(graph, id);
             parallel(chunks, false);
             completions.forEach(Runnable::run);
@@ -619,6 +692,7 @@ public final class HeapSnapshot {
             }
             for (int i = 0; i < rootCount; i++) statics[i].set(statics[i].base, values[i]);
             U.fullFence();
+            return pending;
         }
 
         private void parallel(int chunks, boolean allocate) throws IOException {
@@ -638,6 +712,7 @@ public final class HeapSnapshot {
                                 int tag = in.readInt();
                                 graph[i] = allocate(tag, in);
                                 if (graph[i] instanceof SemanticCodecs.PendingReference) references.add(i);
+                                if (graph[i] instanceof SemanticCodecs.PendingCheck) checks.add(i);
                                 if (tag >= 0 || graph[i] instanceof Object[]) writable[count++] = i;
                             }
                             targets[chunk] = Arrays.copyOf(writable, count);

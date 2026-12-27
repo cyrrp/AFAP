@@ -1,6 +1,11 @@
 package io.github.cyrrp.afap;
 
 import org.json.JSONObject;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.commons.ClassRemapper;
+import org.objectweb.asm.commons.SimpleRemapper;
 
 import java.awt.Transparency;
 import java.awt.color.ColorSpace;
@@ -62,6 +67,7 @@ public final class AfapCoreTest {
             loaders(config);
             customUrlLoaders(config);
             futures();
+            versionChecks(config);
             shaders();
             lazyTextures(config);
             handles(config);
@@ -985,6 +991,52 @@ public final class AfapCoreTest {
         }
     }
 
+    public static final class Check implements Callable<String> {
+        private final List<String> localVersions = List.of("one", "two");
+
+        @Override public String call() {
+            return Thread.currentThread().getName() + "/" + Thread.currentThread().isDaemon() + "/" + localVersions.size();
+        }
+    }
+
+    private static Object[] checks;
+
+    private static void versionChecks(AfapConfig config) throws Exception {
+        // Use the two mod class names in an isolated loader without shipping either jar.
+        try (var mod = new URLClassLoader(new URL[0], ClassLoader.getPlatformClassLoader());
+             var store = new ProfileStore(config, "version-checks")) {
+            var registry = new LoaderRegistry(GAME);
+            var originals = new ArrayList<FutureTask<?>>();
+            for (String pkg : List.of("lunalib.backend.ui", "exerelin.utilities")) {
+                String name = pkg + ".versionchecker.VersionChecker$MainTask";
+                String source = Check.class.getName().replace('.', '/');
+                var writer = new ClassWriter(0);
+                try (var in = GAME.getResourceAsStream(source + ".class")) {
+                    new ClassReader(in).accept(new ClassRemapper(writer,
+                            new SimpleRemapper(Opcodes.ASM9, source, name.replace('.', '/'))), 0);
+                }
+                var type = registry.defineOrLoad(mod, name, writer.toByteArray(), null);
+                originals.add(new FutureTask<>((Callable<?>) type.getConstructor().newInstance()));
+            }
+            checks = new Object[]{originals.get(0), originals.get(1), originals.get(0), new WeakReference<>(originals.get(1))};
+            HeapSnapshot.capture(store, registry, root("checks"));
+            store.publish();
+            assert originals.stream().noneMatch(Future::isDone);
+            checks = null;
+            var pending = HeapSnapshot.restore(store.readBlob("heap"), LoaderRegistry.restore(store, GAME));
+            assert pending.size() == 2 && pending.stream().noneMatch(Future::isDone);
+            assert checks[0] == checks[2] && checks[1] == ((WeakReference<?>) checks[3]).get();
+            HeapSnapshot.startVersionChecks(pending);
+            for (int i = 0; i < 2; i++) {
+                assert checks[i] != originals.get(i);
+                assert ((Future<?>) checks[i]).get(5, TimeUnit.SECONDS).equals("Thread-VC-Main/true/2");
+            }
+            assert originals.stream().noneMatch(Future::isDone);
+            checks = null;
+        }
+        System.out.println("PASS deferred LunaLib and Nexerelin checks, identity and background restart");
+    }
+
     private static void futures() throws Exception {
         var task = new FutureTask<>(() -> 42);
         try {
@@ -992,6 +1044,7 @@ public final class AfapCoreTest {
             throw new AssertionError("Captured a pending task");
         } catch (IOException expected) {
             assert expected.getCause() instanceof TimeoutException && !task.isDone();
+            assert expected.getMessage().contains("callable=" + AfapCoreTest.class.getName());
         }
         Thread.startVirtualThread(task);
         assert SemanticCodecs.awaitCompletion(task, System.nanoTime() + TimeUnit.SECONDS.toNanos(5)) == Future.State.SUCCESS;
@@ -1175,6 +1228,9 @@ public final class AfapCoreTest {
     public static final class OptionalUi {}
     public static final class Hud {
         private OptionalUi ui;
+        private final int[] bars = colors;
+        private long nextScan;
+        private boolean failed;
         private static final int[] colors = {1};
         private static long count;
         private static Object current;
@@ -1230,13 +1286,41 @@ public final class AfapCoreTest {
                 HeapSnapshot.restore(store.readBlob("heap"), registry);
                 assert ((int[]) get.invoke())[0] == 123;
             }
-            current.invoke(hud.getConstructor().newInstance());
-            try (var store = new ProfileStore(config, "missing-reachable-type")) {
-                try {
-                    HeapSnapshot.capture(store, Set.of(hud), Set.of());
-                    throw new AssertionError("Incomplete reachable object accepted");
-                } catch (NoClassDefFoundError expected) { assert expected.getMessage().contains("OptionalUi"); }
-                assert !store.published();
+            Object first = hud.getConstructor().newInstance();
+            Object second = hud.getConstructor().newInstance();
+            lookup.findSetter(hud, "nextScan", long.class).invoke(second, 12345678901L);
+            lookup.findSetter(hud, "failed", boolean.class).invoke(second, true);
+            current.invoke(new Object[]{first, second});
+            for (boolean live : List.of(false, true)) {
+                try (var store = new ProfileStore(config, "missing-reachable-" + live)) {
+                    HeapSnapshot.capture(store, Set.of(hud), live ? Set.of(hud) : Set.of());
+                    store.publish();
+                    var registry = LoaderRegistry.restore(store, GAME);
+                    var restored = registry.restoredClass(hud.getName());
+                    HeapSnapshot.restore(store.readBlob("heap"), registry);
+                    var views = (Object[]) lookup.findStaticGetter(restored, "current", Object.class).invoke();
+                    var bars = lookup.findGetter(restored, "bars", int[].class);
+                    assert views[0] != views[1] && views[1].getClass() == restored;
+                    assert bars.invoke(views[0]) == bars.invoke(views[1]);
+                    assert bars.invoke(views[1]) == lookup.findStaticGetter(restored, "colors", int[].class).invoke();
+                    assert !(boolean) lookup.findGetter(restored, "failed", boolean.class).invoke(views[0]);
+                    assert (boolean) lookup.findGetter(restored, "failed", boolean.class).invoke(views[1]);
+                    assert (long) lookup.findGetter(restored, "nextScan", long.class).invoke(views[1]) == 12345678901L;
+                    byte[] data = store.readBlob("heap");
+                    // ui is the last field of the last object in this single chunk.
+                    var buffer = ByteBuffer.wrap(data);
+                    int ui = buffer.getInt(data.length - 4) - Integer.BYTES;
+                    assert buffer.getInt(ui) == 0;
+                    buffer.putInt(ui, 1);
+                    try {
+                        HeapSnapshot.restore(data, registry);
+                        throw new AssertionError("Non-null reference accepted for an unresolved field");
+                    } catch (IOException expected) {
+                        assert expected.getCause() instanceof IOException cause
+                                && cause.getMessage().contains("Expected null at") : expected;
+                    }
+                    assert lookup.findStaticGetter(restored, "current", Object.class).invoke() == views;
+                }
             }
             Class<?> broken = isolated(MissingStatic.class, mod);
             try (var store = new ProfileStore(config, "missing-static-type")) {

@@ -31,7 +31,7 @@ final class SemanticCodecs {
             SINGLETON = -26, BOOLEAN = -27, LOGGER = -28, PATTERN = -29,
             WEAK_REF = -30, SOFT_REF = -31, PHANTOM_REF = -32, QUEUE = -33, JUL_LOGGER = -34,
             CONSTRUCTOR = -35, ROOT_LOGGER = -36, LOG_MANAGER = -37,
-            METHOD_TYPE = -38, DIRECT_HANDLE = -39, VAR_HANDLE = -40;
+            METHOD_TYPE = -38, DIRECT_HANDLE = -39, VAR_HANDLE = -40, VERSION_CHECK = -41;
     private static final Unsafe U = Unsafe.getUnsafe();
 
     private static final long QUEUE_OFFSET = U.objectFieldOffset(Reference.class, "queue");
@@ -157,6 +157,15 @@ final class SemanticCodecs {
                 out.writeBoolean(pool.isShutdown());
             }
             case FutureTask<?> task -> {
+                if (!task.isDone() && task.getClass() == FutureTask.class) {
+                    Object check = callable(task);
+                    if (versionCheck(check)) {
+                        out.writeInt(VERSION_CHECK);
+                        out.writeInt(id.applyAsInt(check));
+                        AfapAgent.log("Deferred version check " + check.getClass().getName());
+                        return true;
+                    }
+                }
                 var state = awaitCompletion(task, deadline);
                 out.writeInt(FUTURE);
                 out.writeUTF(state.name());
@@ -338,7 +347,31 @@ final class SemanticCodecs {
         }
     }
 
-    // Mod update checks can still be finishing when the loader returns.
+    private static Object callable(FutureTask<?> task) {
+        return U.getReferenceVolatile(task, U.objectFieldOffset(FutureTask.class, "callable"));
+    }
+
+    // Both checkers keep only the local version list in MainTask. Their network
+    // requests, worker pools and partial results are local to call(), never saved.
+    private static boolean versionCheck(Object value) {
+        if (!(value instanceof Callable<?>)) return false;
+        Class<?> type = value.getClass();
+        if (!type.getName().equals("exerelin.utilities.versionchecker.VersionChecker$MainTask")
+                && !type.getName().equals("lunalib.backend.ui.versionchecker.VersionChecker$MainTask")) return false;
+        if (type.getSuperclass() != Object.class) return false;
+        var fields = Arrays.stream(type.getDeclaredFields()).filter(f -> !Modifier.isStatic(f.getModifiers())).toList();
+        return fields.size() == 1 && fields.getFirst().getName().equals("localVersions")
+                && fields.getFirst().getType() == List.class && Modifier.isFinal(fields.getFirst().getModifiers());
+    }
+
+    record PendingCheck(int target) {
+        FutureTask<?> resolve(Object[] graph) throws IOException {
+            Object value = graph[target];
+            if (!versionCheck(value)) throw new IOException("Invalid version check");
+            return new FutureTask<>((Callable<?>) value);
+        }
+    }
+
     static Future.State awaitCompletion(FutureTask<?> task, long deadline) throws IOException {
         if (!task.isDone()) {
             try {
@@ -349,7 +382,9 @@ final class SemanticCodecs {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted waiting for future", interrupted);
             } catch (TimeoutException timeout) {
-                throw new IOException("Unfinished future", timeout);
+                Object work = callable(task);
+                throw new IOException("Unfinished future " + task.getClass().getName()
+                        + (work == null ? "" : " callable=" + work.getClass().getName()), timeout);
             }
         }
         return task.state();
@@ -452,8 +487,10 @@ final class SemanticCodecs {
                 if (in.readBoolean()) pool.shutdown();
                 yield pool;
             }
+            case VERSION_CHECK -> new PendingCheck(Objects.checkIndex(in.readInt(), graph.length));
             case FUTURE -> {
                 var state = Future.State.valueOf(in.readUTF());
+                if (state == Future.State.RUNNING) throw new IOException("Invalid unfinished future");
                 int result = Objects.checkIndex(in.readInt(), graph.length);
                 var task = new FutureTask<>(() -> {
                     Object outcome = graph[result];
@@ -518,7 +555,16 @@ final class SemanticCodecs {
             }
             var fields = new ArrayList<Field>();
             for (Class<?> c = type; c != null; c = c.getSuperclass()) {
-                for (Field f : c.getDeclaredFields()) {
+                Field[] declared;
+                try {
+                    declared = c.getDeclaredFields();
+                } catch (NoClassDefFoundError missing) {
+                    var model = HeapSnapshot.recordedModel(c, missing);
+                    if (model.fields().stream().anyMatch(f -> !Modifier.isStatic(f.flags().flagsMask())))
+                        return List.of(); // The instance layout will validate each field.
+                    throw missing;
+                }
+                for (Field f : declared) {
                     if (!Modifier.isStatic(f.getModifiers())) return List.of();
                     if (Modifier.isFinal(f.getModifiers()) && f.getType() == type) fields.add(f);
                 }

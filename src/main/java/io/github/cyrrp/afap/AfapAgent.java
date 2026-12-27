@@ -216,7 +216,7 @@ public final class AfapAgent {
             if (progress != null) progress.phase = RestoreOverlay.CLASSES;
             var registry = classes.get();
             if (progress != null) progress.phase = RestoreOverlay.HEAP;
-            HeapSnapshot.restore(image.heap, registry);
+            var checks = HeapSnapshot.restore(image.heap, registry);
             GpuSnapshot.restoreFrTextures();
             verifyCodex();
             PatchLibBridge.restore(registry);
@@ -231,6 +231,7 @@ public final class AfapAgent {
             hooks.finishRestore();
             LoaderRegistry.stopRecording();
             PatchLibBridge.verify();
+            HeapSnapshot.startVersionChecks(checks);
             started = true;
             store.commitInputs();
             if (progress != null) {
