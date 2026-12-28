@@ -25,7 +25,7 @@ import static java.nio.file.StandardOpenOption.*;
 /** One writer per cache. A profile becomes visible only after publish succeeds. */
 public final class ProfileStore implements AutoCloseable {
     // Bump when snapshot layout or restore semantics change. Agent builds are not profile inputs.
-    static final String FORMAT_VERSION = "afap-v10";
+    static final String FORMAT_VERSION = "afap-v11";
     public enum Kind { TEXTURE, AUDIO, SCRIPTS }
     public record MediaRef(Kind kind, String hash) {}
     private record Slice(long offset, int length) {}
@@ -117,6 +117,33 @@ public final class ProfileStore implements AutoCloseable {
         if (!name.matches("[a-zA-Z0-9_-]+")) throw new IllegalArgumentException(name);
         return name;
     }
+
+    // A snapshot can outlive the normals another mod selection writes to the shared cache.
+    // The marker describes the index AFTER startup, so the first capture is immediately reusable.
+    private byte[] normalIndex = new byte[0];
+
+    private static byte[] normalIndex(Path normals) throws IOException {
+        if (normals == null) return new byte[0];
+        Path file = normals.resolve("prepatcher-normal-content.bin");
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return new byte[0];
+        var hash = sha256();
+        try (var in = new java.security.DigestInputStream(Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), hash)) {
+            in.transferTo(OutputStream.nullOutputStream());
+        }
+        return hash.digest();
+    }
+
+    void captureNormals(Path normals) throws IOException {
+        normalIndex = normalIndex(normals);
+    }
+
+    boolean matchesNormals(Path normals) throws IOException {
+        try (var marker = Files.newInputStream(profile.resolve("ready"))) {
+            return Arrays.equals(marker.readNBytes(33), normalIndex(normals));
+        }
+    }
+
+    Path patchLibReplay() { return profile.resolve("patchlib-replay.bin"); }
 
     public boolean published() {
         return Files.isRegularFile(profile.resolve("ready"));
@@ -263,7 +290,7 @@ public final class ProfileStore implements AutoCloseable {
         if (stage == null) throw new IllegalStateException("No staged profile");
         if (!incomplete.isEmpty()) throw new IOException("Incomplete blobs in stage: " + incomplete);
         if (mediaFailed || !uncommitted.isEmpty() || !pending.isEmpty() || !additions.isEmpty()) flushMedia();
-        Files.createFile(stage.resolve("ready"));
+        Files.write(stage.resolve("ready"), normalIndex, CREATE_NEW);
         Path previous = moveToQuarantine(profile);
         try {
             Files.move(stage, profile, ATOMIC_MOVE);
@@ -308,9 +335,16 @@ public final class ProfileStore implements AutoCloseable {
     // Hash the caller's view before copying. The GL scratch buffer and OpenAL PCM
     // are reusable immediately after this call, including on a cache hit.
     MediaRef putMedia(Kind kind, ByteBuffer source) throws IOException {
+        return putMedia(mediaKey(kind, source), source);
+    }
+
+    static MediaRef mediaKey(Kind kind, ByteBuffer source) {
         var digest = sha256();
         digest.update(source.duplicate());
-        var key = new MediaRef(kind, HexFormat.of().formatHex(digest.digest()));
+        return new MediaRef(kind, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    MediaRef putMedia(MediaRef key, ByteBuffer source) throws IOException {
         synchronized (this) {
             openMedia(true);
             if (mediaFailed) throw new IOException("Incomplete media write");
@@ -362,7 +396,7 @@ public final class ProfileStore implements AutoCloseable {
         return read(decode.resolve(packFile(key.kind)), slice);
     }
 
-    // Bound optional PNG/OGG copies independently of the single Janino script bundle.
+    // Bound optional PNG/OGG references independently of the single Janino script bundle.
     synchronized boolean canDecode(long size) {
         return size <= decodeLimit - decodeBytes;
     }
@@ -445,7 +479,7 @@ public final class ProfileStore implements AutoCloseable {
         }
     }
 
-    // Only this loader can see the shaded JNI classes and their matching Windows DLL.
+    // Only this loader can see the shaded JNI classes and their matching native library.
     private static final class Zstd {
         static final Method COMPRESS, DECOMPRESS, BOUND, SIZE, WORKERS;
         static final Constructor<? extends InputStream> INPUT;
@@ -474,9 +508,23 @@ public final class ProfileStore implements AutoCloseable {
         // Windows holds the loaded DLL open. Reuse a verified, version-specific copy
         // instead of leaving a new temp file on disk after each game launch.
         private static void loadNative(ClassLoader isolated) throws IOException, ReflectiveOperationException {
+            boolean linux = "Linux".equals(System.getProperty("os.name"));
+            String resource = linux ? "linux/amd64/libzstd-jni-1.5.7-4.so" : "win/amd64/libzstd-jni-1.5.7-4.dll";
             byte[] binary;
-            try (var in = isolated.getResourceAsStream("win/amd64/libzstd-jni-1.5.7-4.dll")) {
-                binary = Objects.requireNonNull(in).readAllBytes();
+            try (var in = isolated.getResourceAsStream(resource)) {
+                if (in == null) throw new IOException("Missing " + resource + ". Install AFAP for your platform.");
+                binary = in.readAllBytes();
+            }
+            if (linux) {
+                // Linux keeps the mapping alive after unlink. Avoid sharing a predictable path in /tmp.
+                Path so = Files.createTempFile("afap-zstd-", ".so");
+                try {
+                    Files.write(so, binary);
+                    loadLibrary(isolated, so.toAbsolutePath());
+                } finally {
+                    Files.deleteIfExists(so);
+                }
+                return;
             }
             String hash = HexFormat.of().formatHex(sha256().digest(binary));
             Path dll = Path.of(System.getProperty("java.io.tmpdir"), "afap-zstd-" + hash + ".dll").toAbsolutePath();
@@ -492,10 +540,14 @@ public final class ProfileStore implements AutoCloseable {
                 }
             }
             if (!Arrays.equals(binary, Files.readAllBytes(dll))) throw new IOException("Wrong Zstd DLL");
+            loadLibrary(isolated, dll);
+        }
+
+        private static void loadLibrary(ClassLoader isolated, Path path) throws ReflectiveOperationException {
             Class<?> nativeApi = isolated.loadClass("com.github.luben.zstd.util.Native");
             Method load = nativeApi.getDeclaredMethod("loadLibraryFile", String.class);
             load.setAccessible(true);
-            load.invoke(null, dll.toString());
+            load.invoke(null, path.toString());
             nativeApi.getMethod("assumeLoaded").invoke(null);
         }
 
@@ -551,12 +603,13 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     static Profile profile(AfapConfig config, List<String> flags, ProfileDiagnostics inputs) throws IOException {
-        Path core = config.gameDir().resolve("starsector-core");
+        Path core = coreDir(config);
         Path mods = modsDir(config);
         Path enabledFile = mods.resolve("enabled_mods.json");
         Path cache = config.cacheDir();
         var scans = new ArrayList<ForkJoinTask<byte[]>>();
-        scans.add(scan(core, 3, cache));
+        scans.add(core.equals(config.gameDir())
+                ? scan(core, 3, cache, null, core, true) : scan(core, 3, cache));
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.isDirectory(miko)) scans.add(scan(miko, 1, cache));
         Path dds = mods.resolve("DDSCache");
@@ -655,7 +708,7 @@ public final class ProfileStore implements AutoCloseable {
         String enabled = readJson(mods.resolve("enabled_mods.json"));
         add(digest, enabled);
         var roots = new ArrayList<Path>();
-        roots.add(config.gameDir().resolve("starsector-core"));
+        roots.add(coreDir(config));
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.exists(miko)) roots.add(miko);
         roots.addAll(enabledMods(config, mods, enabled).roots());
@@ -664,6 +717,8 @@ public final class ProfileStore implements AutoCloseable {
             var paths = new ArrayList<Path>();
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
                 @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (root.equals(config.gameDir()) && !root.equals(dir) && root.equals(dir.getParent())
+                            && !coreFolder(dir)) return FileVisitResult.SKIP_SUBTREE;
                     return skipDirectory(root, dir, config.cacheDir()) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
                 }
 
@@ -697,6 +752,20 @@ public final class ProfileStore implements AutoCloseable {
                 && dir.getParent().getFileName().toString().toLowerCase(Locale.ROOT).contains("graphicslib");
     }
 
+    private static Path coreDir(AfapConfig config) {
+        Path game = config.gameDir();
+        Path nested = game.resolve("starsector-core");
+        return !Files.isDirectory(nested) && Files.isRegularFile(game.resolve("starfarer.api.jar")) ? game : nested;
+    }
+
+    // On flat Linux installations, mods, saves and launcher state sit beside the core assets.
+    private static boolean coreFolder(Path dir) {
+        return switch (dir.getFileName().toString()) {
+            case "data", "graphics", "sounds", "native" -> true;
+            default -> false;
+        };
+    }
+
     private static Path modsDir(AfapConfig config) {
         return gamePath(config, "mods");
     }
@@ -708,7 +777,7 @@ public final class ProfileStore implements AutoCloseable {
     private static Path gamePath(AfapConfig config, String name) {
         String path = System.getProperty("com.fs.starfarer.settings.paths." + name, "");
         return path.isBlank() ? config.gameDir().resolve(name)
-                : config.gameDir().resolve("starsector-core").resolve(path).normalize();
+                : coreDir(config).resolve(path).normalize();
     }
 
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip) {
@@ -734,19 +803,19 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated) {
-        return scan(root, depth, skip, generated, root);
+        return scan(root, depth, skip, generated, root, false);
     }
 
-    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated, Path base) {
+    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated, Path base, boolean flat) {
         return ForkJoinTask.adapt(() -> {
-            try { return metadata(root, depth, skip, generated, base); }
+            try { return metadata(root, depth, skip, generated, base, flat); }
             catch (IOException e) { throw new UncheckedIOException(e); }
         }).fork();
     }
 
     private record FileStamp(String name, long size, long modified) {}
 
-    private static byte[] metadata(Path root, int depth, Path skip, Path generated, Path base) throws IOException {
+    private static byte[] metadata(Path root, int depth, Path skip, Path generated, Path base, boolean flat) throws IOException {
         var files = new ArrayList<FileStamp>();
         var children = new TreeMap<String, ForkJoinTask<byte[]>>();
         int prefix = root.toString().length() + 1;
@@ -756,7 +825,8 @@ public final class ProfileStore implements AutoCloseable {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(generated) || skipDirectory(root, dir, skip)) return FileVisitResult.SKIP_SUBTREE;
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
-                children.put(dir.getFileName().toString(), scan(dir, depth - 1, skip, generated, base));
+                if (flat && !coreFolder(dir)) return FileVisitResult.SKIP_SUBTREE;
+                children.put(dir.getFileName().toString(), scan(dir, depth - 1, skip, generated, base, false));
                 return FileVisitResult.SKIP_SUBTREE;
             }
 

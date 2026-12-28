@@ -92,7 +92,7 @@ public final class PatchLibTest {
         }
         boolean broken = mode.equals("brokenHandler");
         boolean mandatory = mode.equals("mandatory");
-        if (!broken && !mandatory && !mode.equals("capture") && !mode.equals("restore") && !mode.equals("collision")) {
+        if (!broken && !mandatory && !mode.equals("capture") && !mode.equals("restore") && !mode.equals("badReplay") && !mode.equals("collision")) {
             assert !AfapAgent.isActive();
             var log = Files.readString(Path.of(args[1]));
             log = log.substring(log.lastIndexOf("[AFAP] === Startup "));
@@ -196,7 +196,9 @@ public final class PatchLibTest {
                     return;
                 }
             }
+            boolean primed = Files.exists(store.patchLibReplay()) && !mode.equals("badReplay");
             restoreWithOptionalDependency(inst, registry);
+            assert Files.isRegularFile(store.patchLibReplay());
             checkLog(false);
             if (partial) {
                 assert sites().equals(Files.readAllLines(game.resolve("sites")));
@@ -219,16 +221,20 @@ public final class PatchLibTest {
             assert value(known) == 41;
             variable.set(40);
             assert SystemTarget.value() == 8;
-            assert count("hits") == 7 : count("hits"); // Six PatchLib targets and a preloaded system class
-            assert count("live") == 1 : count("live"); // Known has a frozen <clinit>
+            // The first restore records Known's frozen <clinit> variant for this snapshot.
+            int expectedHits = primed ? 8 : 7;
+            assert count("hits") == expectedHits : count("hits");
+            assert count("live") == (primed ? 0 : 1) : count("live");
             assert count("retransformed") >= 2;
             inst.retransformClasses(SystemTarget.class);
-            assert count("hits") == 8 && SystemTarget.value() == 8;
+            assert count("hits") == expectedHits + 1 && SystemTarget.value() == 8;
             var handler = loader.loadClass(HANDLER);
             assert !PatchLib.isPatchEnabled(handler) && value(known) == 40;
             PatchLib.enablePatch(handler);
             assert value(known) == 42;
+            int before = count("live");
             inst.retransformClasses(known);
+            assert count("live") == before + 1; // No secondary input outside the restore batch.
             assert value(known) == 42;
             assert Arrays.stream(inst.getAllLoadedClasses()).noneMatch(c -> c.getName().equals(LATE));
             var query = ClassQuery.create().typeName(KNOWN).build();
@@ -400,6 +406,12 @@ public final class PatchLibTest {
             try (var profiles = Files.list(game.resolve("cache/profiles"))) {
                 blob = profiles.findFirst().orElseThrow().resolve("patchlib.zst");
             }
+            Path replay = blob.resolveSibling("patchlib-replay.bin");
+            byte[] variant = Files.readAllBytes(replay);
+            variant[variant.length - 1] ^= 1;
+            Files.write(replay, variant);
+            child(agent, "badReplay", "PatchLib supplement ignored");
+            child(agent, "restore", "PASS PatchLib restore");
             byte[] bytes = Files.readAllBytes(blob);
             bytes[bytes.length - 1] ^= 1;
             Files.write(blob, bytes);
@@ -476,7 +488,7 @@ public final class PatchLibTest {
     }
 
     private static void child(Path agent, String mode, String expected, boolean partial, String... options) throws Exception {
-        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java.exe").toString(),
+        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java").toString(),
                 "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-ea",
                 "-Djava.io.tmpdir=" + game, "-Dafap.gameDir=" + game, "-Dafap.cacheDir=" + game.resolve("cache")));
         command.addAll(List.of(options));

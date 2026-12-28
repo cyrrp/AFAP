@@ -13,6 +13,7 @@ final class ProfileDiagnostics {
     private static final int MAGIC = 0x41464901;
     private static final int MAX_ROOT_BYTES = 128 << 20;
     private final AfapConfig config;
+    boolean normalsChanged;
     private final Map<String, MessageDigest> groups = new LinkedHashMap<>();
     private final List<byte[]> scans = new ArrayList<>();
 
@@ -39,6 +40,7 @@ final class ProfileDiagnostics {
             groups.forEach((key, digest) -> hashes.put(key, HexFormat.of().formatHex(digest.digest())));
             if (capture) {
                 if (config.forceRebuild()) log("CAPTURE reason=forceRebuild");
+                else if (normalsChanged) log("CAPTURE reason=GraphicsLib normal index changed");
                 else if (published) log("CAPTURE reason=changed LunaSettings used at startup");
                 else if (quarantined(fingerprint)) log("CAPTURE reason=matching snapshot quarantined");
                 else log("CAPTURE reason=no published snapshot for this profile");

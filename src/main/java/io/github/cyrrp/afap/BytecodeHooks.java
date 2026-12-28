@@ -33,11 +33,9 @@ final class BytecodeHooks implements ClassFileTransformer {
     private static final String FR = "com/genir/renderer/overrides/loading/";
     private static final String FAST_LOADER = FR + "FileLoaderFast";
     private static final String TEXTURE = "com/fs/graphics/TextureLoader";
-    private static final String SETTINGS = "com/fs/starfarer/settings/StarfarerSettings$1";
-    private static final String UTILS = "com/fs/starfarer/loading/LoadingUtils";
     private static final String JANINO = FR + "MultiThreadedJaninoClassLoader";
     private static final String LUNA = LunaTracker.LOADER.replace('.', '/');
-    private static final Set<String> TEMPORARY = Set.of(FAST_LOADER, TEXTURE, SOUND, SETTINGS, UTILS, JANINO,
+    private static final Set<String> TEMPORARY = Set.of(FAST_LOADER, TEXTURE, SOUND, JANINO,
             JANINO + "$JavaSourceCompiler", LUNA);
     private Temporary temporary;
     private final boolean capture;
@@ -219,10 +217,6 @@ final class BytecodeHooks implements ClassFileTransformer {
                         && method.desc.equals("(Ljava/lang/String;Ljava/lang/String;)L" + FR + "textures/TextureData;"))
                     texture(method);
                 if (name.equals(SOUND) && method.name.equals("loadOgg")) sound(method);
-                if (name.equals(SETTINGS) && method.name.equals("loadJSON") && Type.getArgumentCount(method.desc) == 2)
-                    json(method, true);
-                if (name.equals(UTILS) && method.desc.equals("(Ljava/lang/String;)Lorg/json/JSONObject;"))
-                    json(method, false);
                 if (name.startsWith(JANINO) && method.name.equals("getBytecode")) {
                     for (var insn : method.instructions) {
                         if (insn instanceof MethodInsnNode get && get.owner.equals("java/util/Map") && get.name.equals("get")) {
@@ -266,26 +260,6 @@ final class BytecodeHooks implements ClassFileTransformer {
                     "(Ljava/lang/Throwable;Ljava/lang/String;Ljava/lang/String;Z)Ljava/io/InputStream;"));
             body.add(new InsnNode(ARETURN));
             return;
-        }
-    }
-
-    private static void json(MethodNode method, boolean select) {
-        var body = method.instructions;
-        for (var insn : body.toArray()) {
-            if (!(insn instanceof MethodInsnNode read) || !read.owner.equals(UTILS)) continue;
-            if (select && read.desc.equals("(Ljava/lang/String;)Lorg/json/JSONObject;")) {
-                var code = new InsnList();
-                code.add(new InsnNode(DUP));
-                boolean scoped = method.desc.startsWith("(Ljava/lang/String;Ljava/lang/String;");
-                code.add(scoped ? new VarInsnNode(ALOAD, 2) : new InsnNode(ACONST_NULL));
-                code.add(scoped ? new InsnNode(ICONST_1) : new VarInsnNode(ILOAD, 2));
-                code.add(call("WarmCapture", "select", "(Ljava/lang/String;Ljava/lang/String;Z)V"));
-                body.insertBefore(read, code);
-            } else if (!select && read.desc.equals("(Ljava/lang/String;)Ljava/lang/String;")) {
-                body.insertBefore(read, new LdcInsnNode(new Handle(H_INVOKESTATIC, UTILS, read.name, read.desc, false)));
-                body.set(read, call("WarmCapture", "source",
-                        "(Ljava/lang/String;Ljava/lang/invoke/MethodHandle;)Ljava/lang/String;"));
-            }
         }
     }
 
@@ -481,6 +455,16 @@ final class BytecodeHooks implements ClassFileTransformer {
                     break;
                 }
             }
+        } else if (capture && (name.equals("glGenBuffers") || name.equals("glDeleteBuffers"))) {
+            atReturn(method, () -> {
+                var code = new InsnList();
+                boolean batch = method.desc.equals("(Ljava/nio/IntBuffer;)V");
+                if (method.desc.equals("()I")) code.add(new InsnNode(DUP));
+                else code.add(new VarInsnNode(batch ? ALOAD : ILOAD, 0));
+                code.add(new InsnNode(name.equals("glGenBuffers") ? ICONST_1 : ICONST_0));
+                code.add(call("GpuSnapshot", "bufferNames", batch ? "(Ljava/nio/IntBuffer;Z)V" : "(IZ)V"));
+                return code;
+            });
         } else if (name.equals("glDeleteTextures")) {
             atReturn(method, () -> {
                 var code = new InsnList();

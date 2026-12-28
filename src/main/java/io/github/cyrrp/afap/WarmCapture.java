@@ -5,6 +5,7 @@ import java.io.*;
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 import java.nio.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -25,10 +26,6 @@ public final class WarmCapture {
     private final Set<String> preloaded = ConcurrentHashMap.newKeySet();
     private final LongAdder janinoHits = new LongAdder();
     private final Stats png = new Stats(), ogg = new Stats();
-    private final Map<Request, String> sources = new ConcurrentHashMap<>();
-    private final ThreadLocal<Request> request = new ThreadLocal<>();
-    private final LongAdder negative = new LongAdder(), json = new LongAdder();
-
     private static final class Stats {
         final LongAdder hits = new LongAdder(), misses = new LongAdder(), saved = new LongAdder();
         final LongAdder stored = new LongAdder(), corrupt = new LongAdder();
@@ -53,55 +50,15 @@ public final class WarmCapture {
 
     static void discard() { active = null; }
 
-    static void finish() {
+    static void finish() throws IOException {
         var cache = active;
         discard();
-        cache.sources.clear();
+        cache.store.captureNormals(cache.normals);
         cache.saveScripts();
         if (cache.generatedNormals.sum() != 0)
             AfapAgent.log("GraphicsLib newly generated normals loaded=" + cache.generatedNormals.sum());
         AfapAgent.log("DecodeCache PNG " + cache.png + " OGG " + cache.ogg);
-        AfapAgent.log("Janino preloaded=" + cache.preloaded.size() + " hits=" + cache.janinoHits
-                + " JSON hits=" + cache.json + " negativeHits=" + cache.negative);
-    }
-
-    private record Request(String path, String mod) {}
-    private static final String MISSING = new String(), NO_FILE = new String();
-
-    // StarfarerSettings$1 selects the mod. LoadingUtils consumes that selection exactly once.
-    public static void select(String path, String mod, boolean includeMods) {
-        var cache = active;
-        if (cache != null && includeMods) cache.request.set(new Request(path, mod));
-    }
-
-    public static String source(String path, MethodHandle read) throws Throwable {
-        var cache = active;
-        if (cache == null) return (String) read.invokeExact(path);
-        var key = cache.request.get();
-        cache.request.remove();
-        if (key == null || !key.path.equals(path)) return (String) read.invokeExact(path);
-        String text = cache.sources.get(key);
-        if (text == MISSING || text == NO_FILE) {
-            cache.negative.increment();
-            if (text == NO_FILE) throw new FileNotFoundException(path);
-            throw new RuntimeException(missing(path));
-        }
-        if (text != null) {
-            cache.json.increment();
-            return text;
-        }
-        try {
-            text = (String) read.invokeExact(path);
-            if (text != null) cache.sources.put(key, text);
-            return text;
-        } catch (FileNotFoundException e) {
-            if (path.equals(e.getMessage())) cache.sources.put(key, NO_FILE);
-            throw e;
-        } catch (RuntimeException e) {
-            if (e.getClass() == RuntimeException.class && missing(path).equals(e.getMessage()))
-                cache.sources.put(key, MISSING);
-            throw e;
-        }
+        AfapAgent.log("Janino preloaded=" + cache.preloaded.size() + " hits=" + cache.janinoHits);
     }
 
     private static String missing(String path) {
@@ -195,13 +152,18 @@ public final class WarmCapture {
         final Object hit;
         final long start;
 
-        Decode(byte[] source, WarmCapture cache, Class<?> type, String channels, boolean alpha) {
+        Decode(byte[] source, WarmCapture cache, Class<?> type, String channels, boolean alpha, Class<?> provider) {
             super(source);
             long lookup = System.nanoTime();
             boolean audio = channels != null;
             stats = audio ? cache.ogg : cache.png;
             var digest = ProfileStore.sha256();
-            digest.update((byte) 1); // Decode format
+            digest.update((byte) 2); // Version 2 references, separate namespaces for PNG and PCM.
+            if (!audio) digest.update(PNG_RECIPE);
+            if (audio) {
+                String shape = provider.getName() + "\0" + type.getName() + "\0" + channels + "\0" + ByteOrder.nativeOrder() + "\0";
+                digest.update(shape.getBytes(StandardCharsets.UTF_8));
+            }
             digest.update((byte) (audio ? 2 : alpha ? 1 : 0));
             key = new MediaRef(audio ? AUDIO : TEXTURE, HexFormat.of().formatHex(digest.digest(source)));
             Object result = null;
@@ -211,8 +173,8 @@ public final class WarmCapture {
                     var in = ByteBuffer.wrap(data);
                     long nanos = in.getLong();
                     result = type.getConstructor().newInstance();
-                    if (audio) sound(result, channels, in, null);
-                    else texture(result, in, null);
+                    if (audio) sound(result, channels, in, cache.store, key);
+                    else texture(result, in, cache.store, key);
                     stats.hits.increment();
                     stats.saved.add(nanos - (System.nanoTime() - lookup));
                 }
@@ -228,14 +190,15 @@ public final class WarmCapture {
         void save(Object value, String channels) {
             long nanos = System.nanoTime() - start;
             var cache = active;
-            if (cache == null || !expensive(nanos)) return;
+            if (cache == null || (channels == null && !expensive(nanos))) return;
             try {
-                ByteBuffer data = channels == null ? texture(value, null, cache.store)
-                        : sound(value, channels, null, cache.store);
+                ByteBuffer data = channels == null ? texture(value, null, cache.store, key)
+                        : sound(value, channels, null, cache.store, key);
                 if (data == null) return;
                 data.putLong(0, nanos);
+                data.put(binding(key, data.array()));
                 if (cache.store.remember(key, data.array())) stats.stored.increment();
-            } catch (ReflectiveOperationException | RuntimeException e) {
+            } catch (IOException | ReflectiveOperationException | RuntimeException e) {
                 stats.corrupt.increment();
             }
         }
@@ -248,7 +211,7 @@ public final class WarmCapture {
         try (input) { source = input.readAllBytes(); }
         if (source.length < 8 || ByteBuffer.wrap(source).getLong() != 0x89504e470d0a1a0aL)
             return new ByteArrayInputStream(source);
-        return new Decode(source, cache, type, null, "TEXTURE_ALPHA_ADDER".equals(mode));
+        return new Decode(source, cache, type, null, "TEXTURE_ALPHA_ADDER".equals(mode), null);
     }
 
     public static Object hit(InputStream input) { return input instanceof Decode d ? d.hit : null; }
@@ -262,7 +225,7 @@ public final class WarmCapture {
         if (cache == null) return load.invoke(decoder, input);
         byte[] source;
         try (input) { source = input.readAllBytes(); }
-        var stream = new Decode(source, cache, load.type().returnType(), channels, false);
+        var stream = new Decode(source, cache, load.type().returnType(), channels, false, decoder.getClass());
         if (stream.hit != null) return stream.hit;
         Object result = load.invoke(decoder, stream);
         stream.save(result, channels);
@@ -273,14 +236,33 @@ public final class WarmCapture {
         return ByteBuffer.allocateDirect(in.remaining()).order(ByteOrder.nativeOrder()).put(in).flip();
     }
 
-    private static ByteBuffer texture(Object value, ByteBuffer data, ProfileStore store) throws ReflectiveOperationException {
+    // Isolated decoder epoch for these FR builds and the default JDK reader only.
+    private static final byte[] PNG_RECIPE = ("FR-1.0.10/PNG1/" + Runtime.version() + "/"
+            + System.getProperty("java.vendor")).getBytes(StandardCharsets.UTF_8);
+
+    private static byte[] rgbaHash(ByteBuffer pixels, int width, boolean alpha) {
+        var hash = ProfileStore.sha256();
+        if (alpha) hash.update(pixels);
+        else {
+            var row = new byte[width * 4];
+            for (int i = 3; i < row.length; i += 4) row[i] = -1;
+            while (pixels.hasRemaining()) {
+                for (int i = 0; i < row.length; i += 4) pixels.get(row, i, 3);
+                hash.update(row);
+            }
+        }
+        return hash.digest();
+    }
+
+    private static ByteBuffer texture(Object value, ByteBuffer data, ProfileStore store, MediaRef key) throws ReflectiveOperationException, IOException {
         boolean read = data != null;
         Class<?> type = value.getClass();
         Field buffer = type.getField("buffer");
         ByteBuffer pixels = read ? null : ((ByteBuffer) buffer.get(value)).duplicate();
         if (!read) {
-            int size = Math.addExact(40, pixels.remaining());
-            if (!store.canDecode(size)) return null;
+            int size = 104;
+            // Leave room for short OGG references within the shared decode budget.
+            if (!store.canDecode((long) size + (1 << 20))) return null;
             data = ByteBuffer.allocate(size).position(8);
         }
         for (String name : List.of("imageWidth", "imageHeight", "width", "height")) {
@@ -296,14 +278,42 @@ public final class WarmCapture {
             if (read) field.set(value, new Color(data.getInt(), true));
             else data.putInt(((Color) field.get(value)).getRGB());
         }
-        if (read) buffer.set(value, pixels(data));
-        else data.put(pixels);
+        int width = data.getInt(16), height = data.getInt(20);
+        boolean hasAlpha = alpha.getBoolean(value);
+        int count = Math.multiplyExact(width, height);
+        if (width <= 0 || height <= 0 || data.getInt(8) != width || data.getInt(12) != height
+                || data.getInt(24) != (hasAlpha ? 1 : 0)) throw new IllegalArgumentException();
+        int rawSize = Math.multiplyExact(count, hasAlpha ? 4 : 3);
+        if (!read) {
+            if (pixels.remaining() != rawSize) return null;
+            data.put(rgbaHash(pixels, width, hasAlpha));
+        } else {
+            byte[] ref = data.array();
+            if (ref.length != 104 || !Arrays.equals(ref, 72, 104, binding(key, ref), 0, 32))
+                throw new IOException("Invalid PNG link");
+            byte[] rgba = store.readMedia(new MediaRef(TEXTURE, HexFormat.of().formatHex(ref, 40, 72)));
+            if (rgba.length != Math.multiplyExact(count, 4)
+                    || !Arrays.equals(ref, 40, 72, ProfileStore.sha256().digest(rgba), 0, 32)) throw new IOException("Wrong PNG media");
+            if (!hasAlpha) for (int i = 0, j = 0; i < rgba.length; i += 4) {
+                if (rgba[i + 3] != -1) throw new IllegalArgumentException();
+                rgba[j++] = rgba[i]; rgba[j++] = rgba[i + 1]; rgba[j++] = rgba[i + 2];
+            }
+            buffer.set(value, pixels(ByteBuffer.wrap(rgba, 0, rawSize)));
+        }
         return data;
     }
 
+    // Bind decode cost, metadata and media reference to the source key.
+    private static byte[] binding(MediaRef key, byte[] ref) {
+        var digest = ProfileStore.sha256();
+        digest.update(HexFormat.of().parseHex(key.hash()));
+        digest.update(ref, 0, ref.length - 32);
+        return digest.digest();
+    }
+
     // RC10 reuses one obfuscated name for both a ByteBuffer and an int.
-    private static ByteBuffer sound(Object value, String channels, ByteBuffer data, ProfileStore store)
-            throws ReflectiveOperationException {
+    private static ByteBuffer sound(Object value, String channels, ByteBuffer data, ProfileStore store, MediaRef key)
+            throws ReflectiveOperationException, IOException {
         Field pcm = null, rate = null, count = null;
         for (Field field : value.getClass().getFields()) {
             if (field.getType() == ByteBuffer.class) pcm = field;
@@ -312,15 +322,20 @@ public final class WarmCapture {
             else rate = field;
         }
         if (data != null) {
+            byte[] ref = data.array();
+            if (ref.length != 80 || !Arrays.equals(ref, 48, 80, binding(key, ref), 0, 32))
+                throw new IOException("Invalid PCM link");
+            byte[] pcmBytes = store.readMedia(new MediaRef(AUDIO, HexFormat.of().formatHex(ref, 16, 48)));
+            if (!Arrays.equals(ref, 16, 48, ProfileStore.sha256().digest(pcmBytes), 0, 32))
+                throw new IOException("Wrong PCM media");
             count.setInt(value, data.getInt());
             rate.setInt(value, data.getInt());
-            pcm.set(value, pixels(data));
+            pcm.set(value, pixels(ByteBuffer.wrap(pcmBytes)));
             return data;
         }
-        var bytes = ((ByteBuffer) pcm.get(value)).duplicate();
-        int size = Math.addExact(16, bytes.remaining());
-        if (!store.canDecode(size)) return null;
-        return ByteBuffer.allocate(size).position(8)
-                .putInt(count.getInt(value)).putInt(rate.getInt(value)).put(bytes);
+        var digest = ProfileStore.sha256();
+        digest.update(((ByteBuffer) pcm.get(value)).duplicate());
+        return ByteBuffer.allocate(80).position(8)
+                .putInt(count.getInt(value)).putInt(rate.getInt(value)).put(digest.digest());
     }
 }

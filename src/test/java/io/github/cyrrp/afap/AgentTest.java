@@ -54,7 +54,7 @@ public final class AgentTest {
             System.setErr(original);
         }
         assert errors.toString().contains("PASS_THROUGH") && errors.toString().contains("continuing gameplay");
-        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString(),
+        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-XX:-UsePerfData", "-Djava.io.tmpdir=" + dir, "-cp", System.getProperty("java.class.path"),
                 AgentTest.class.getName(), "mutated").redirectErrorStream(true).start();
         String output = new String(child.getInputStream().readAllBytes());
@@ -131,7 +131,7 @@ public final class AgentTest {
     private static void shutdown(AfapConfig config) throws Exception {
         Path dir = Files.createTempDirectory(config.cacheDir(), "exit-");
         try {
-            var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString(),
+            var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED", "-Djava.io.tmpdir=" + config.cacheDir(),
                     "-cp", System.getProperty("java.class.path"), AgentTest.class.getName(), "publish", dir.toString())
                     .redirectErrorStream(true).start();

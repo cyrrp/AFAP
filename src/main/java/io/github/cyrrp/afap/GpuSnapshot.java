@@ -12,6 +12,7 @@ import static io.github.cyrrp.afap.ProfileStore.Kind.TEXTURE;
 import static org.lwjgl.opengl.GL11.*;
 import static org.lwjgl.opengl.GL12.*;
 import static org.lwjgl.opengl.GL13.*;
+import static org.lwjgl.opengl.GL14.GL_GENERATE_MIPMAP;
 import static org.lwjgl.opengl.GL15.*;
 import static org.lwjgl.opengl.GL20.*;
 import static org.lwjgl.opengl.GL30.*;
@@ -25,6 +26,8 @@ public final class GpuSnapshot {
     private static final Map<Integer, Integer> textures = new ConcurrentHashMap<>();
     private static final Map<Integer, Texture> pending = new ConcurrentHashMap<>();
     private static final Set<Integer> buffers = ConcurrentHashMap.newKeySet();
+    private static final Set<Integer> generated = new HashSet<>();
+    private static int allocations;
     private static final Set<Integer> arrays = ConcurrentHashMap.newKeySet();
     private static final Set<Integer> frames = ConcurrentHashMap.newKeySet();
     private static final Set<Integer> renders = ConcurrentHashMap.newKeySet();
@@ -52,6 +55,8 @@ public final class GpuSnapshot {
         store = null;
         textures.clear();
         buffers.clear();
+        generated.clear();
+        allocations = 0;
         arrays.clear();
         frames.clear();
         renders.clear();
@@ -67,6 +72,18 @@ public final class GpuSnapshot {
             case GL_RENDERBUFFER -> renders.add(id);
             default -> textures.put(id, kind);
         }
+    }
+
+    public static synchronized void bufferNames(int id, boolean allocated) {
+        if (!recording || id == 0) return;
+        if (allocated) {
+            generated.add(id);
+            allocations++;
+        } else generated.remove(id);
+    }
+
+    public static void bufferNames(IntBuffer ids, boolean allocated) {
+        if (recording) for (int i = ids.position(); i < ids.limit(); i++) bufferNames(ids.get(i), allocated);
     }
 
     public static void delete(int id) {
@@ -163,8 +180,7 @@ public final class GpuSnapshot {
         return (ExecutorService) field(field(currentContext(), "exec"), "execActual");
     }
 
-    private static Object render(Callable<Void> operation) throws Exception {
-        Object context = currentContext();
+    private static void render(Object context, Callable<Void> operation) throws Exception {
         Object executor = field(context, "exec");
         var flush = (Future<?>) executor.getClass().getMethod("swapFramesAndSync").invoke(executor);
         if (flush != null) flush.get();
@@ -191,17 +207,18 @@ public final class GpuSnapshot {
             check("state reset");
             return null;
         }).get();
-        return context;
     }
 
     static void capture() throws Exception {
         var data = new ByteArrayOutputStream();
         var out = new DataOutputStream(data);
-        Object context = render(() -> {
+        Object context = currentContext();
+        render(context, () -> {
             recording = false;
             if (failure != null) throw failure;
             if (textures.isEmpty()) throw new IOException("Missing texture hooks");
             commands.writeTo(out);
+            writeUnbound(out, context);
             out.writeUTF("");
             out.writeInt(glGetInteger(GL_CURRENT_PROGRAM));
             saveBuffers(out);
@@ -219,8 +236,9 @@ public final class GpuSnapshot {
         if (progress != null) progress.textures = textures;
         store = source;
         var in = new DataInputStream(new ByteArrayInputStream(data));
-        Object context = render(() -> {
-            replay(in);
+        Object context = currentContext();
+        render(context, () -> {
+            replay(in, context);
             loadBuffers(in);
             loadTextures(in);
             loadFrames(in);
@@ -296,11 +314,50 @@ public final class GpuSnapshot {
         if (actual != expected) throw new IOException("GL ID or location " + actual + " expected " + expected);
     }
 
-    private static void replay(DataInputStream in) throws IOException {
+    private static Collection<?> bufferCache(Object context) throws ReflectiveOperationException {
+        return (Collection<?>) field(field(context, "bufferGenerator"), "cache");
+    }
+
+    // Only issued, still live names without GL storage need explicit reservation.
+    private static synchronized void writeUnbound(DataOutputStream out, Object context) throws Exception {
+        generated.removeAll(bufferCache(context));
+        generated.removeIf(id -> glIsBuffer(id));
+        if (generated.isEmpty()) return;
+        out.writeUTF("reserveBuffers");
+        out.writeInt(allocations);
+        out.writeInt(generated.size());
+        for (int id : new TreeSet<>(generated)) out.writeInt(id);
+    }
+
+    private static void reserveBuffers(DataInputStream in, int budget, Object context) throws Exception {
+        int count = in.readInt();
+        if (count < 1 || count > budget || count > in.available() / 4) throw new IOException("Invalid buffer names");
+        var missing = new HashSet<Integer>();
+        for (int i = 0; i < count; i++) {
+            int id = in.readInt();
+            if (id == 0 || !missing.add(id) || glIsBuffer(id)) throw new IOException("Conflicting buffer " + id);
+        }
+        buffers.addAll(missing);
+        missing.removeAll(bufferCache(context));
+        var extra = new ArrayList<Integer>();
+        try {
+            while (!missing.isEmpty() && budget-- > 0) {
+                int id = glGenBuffers();
+                if (id == 0) break;
+                if (!missing.remove(id)) extra.add(id);
+            }
+            if (!missing.isEmpty()) throw new IOException("Cannot reserve buffer names " + missing);
+        } finally {
+            for (int id : extra) glDeleteBuffers(id);
+        }
+    }
+
+    private static void replay(DataInputStream in, Object context) throws Exception {
         int compiled = 0, linked = 0, locations = 0;
         for (String op; !(op = in.readUTF()).isEmpty();) {
             int id = in.readInt();
             switch (op) {
+                case "reserveBuffers" -> reserveBuffers(in, id, context);
                 case "glCreateProgram" -> exact(glCreateProgram(), id);
                 case "glCreateShader" -> exact(glCreateShader(id), in.readInt());
                 case "glShaderSource" -> glShaderSource(id, readShaderSource(in));
@@ -342,7 +399,7 @@ public final class GpuSnapshot {
     }
 
     private static final int[] PARAMS = {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S,
-            GL_TEXTURE_WRAP_T, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, 0x8191, 0x884C, 0x884D,
+            GL_TEXTURE_WRAP_T, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_GENERATE_MIPMAP, 0x884C, 0x884D,
             0x8E42, 0x8E43, 0x8E44, 0x8E45};
     private static final int[] FLOATS = {GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, 0x8501, 0x84FE};
 
@@ -363,9 +420,92 @@ public final class GpuSnapshot {
         glBindBuffer(pack ? 0x88EB : 0x88EC, 0);
     }
 
-    private static void saveTextures(DataOutputStream out) throws IOException {
+    // Each batch owns its direct buffer until the render thread has published all its levels.
+    private static final class TextureWrites {
+        private static final int CAPACITY = 16 << 20;
+        private record Read(byte[] prefix, ByteBuffer pixels) {}
+        private static final class Batch {
+            final ByteBuffer arena = ByteBuffer.allocateDirect(CAPACITY);
+            final ArrayList<Read> reads = new ArrayList<>();
+            CompletableFuture<List<ProfileStore.MediaRef>> hashes;
+        }
+
+        private final DataOutputStream output;
+        private final ExecutorService workers;
+        private final ArrayDeque<Batch> queue = new ArrayDeque<>(), spare = new ArrayDeque<>();
+        private final ByteArrayOutputStream prefix = new ByteArrayOutputStream(128);
+        final DataOutputStream header = new DataOutputStream(prefix);
+        private Batch current;
+
+        TextureWrites(DataOutputStream output, ExecutorService workers) {
+            this.output = output;
+            this.workers = workers;
+        }
+
+        ByteBuffer reserve(int size) throws IOException {
+            if (size > CAPACITY) {
+                drain();
+                return buffer(size);
+            }
+            if (current != null && (size > current.arena.remaining() || current.reads.size() >= 512)) submit();
+            if (current == null) {
+                if (queue.size() == 3) publish();
+                current = spare.isEmpty() ? new Batch() : spare.removeFirst();
+            }
+            int offset = current.arena.position();
+            current.arena.position(offset + size);
+            return current.arena.slice(offset, size).order(ByteOrder.nativeOrder());
+        }
+
+        void append(ByteBuffer pixels) throws IOException {
+            var read = new Read(prefix.toByteArray(), pixels);
+            prefix.reset();
+            if (pixels.remaining() > CAPACITY) write(read, ProfileStore.mediaKey(TEXTURE, pixels));
+            else current.reads.add(read);
+        }
+
+        private void submit() {
+            if (current == null) return;
+            var batch = current;
+            batch.hashes = CompletableFuture.supplyAsync(() -> batch.reads.stream()
+                    .map(r -> ProfileStore.mediaKey(TEXTURE, r.pixels)).toList(), workers);
+            queue.addLast(batch);
+            current = null;
+        }
+
+        private void publish() throws IOException {
+            var batch = queue.removeFirst();
+            var keys = batch.hashes.join();
+            for (int i = 0; i < keys.size(); i++) write(batch.reads.get(i), keys.get(i));
+            batch.reads.clear();
+            batch.hashes = null;
+            batch.arena.clear();
+            spare.addLast(batch);
+        }
+
+        private void write(Read read, ProfileStore.MediaRef key) throws IOException {
+            output.write(read.prefix);
+            String hash = store.putMedia(key, read.pixels).hash();
+            output.writeUTF(hash);
+        }
+
+        private void drain() throws IOException {
+            submit();
+            while (!queue.isEmpty()) publish();
+        }
+
+        void finish() throws IOException {
+            drain();
+            prefix.writeTo(output);
+        }
+    }
+
+    private static void saveTextures(DataOutputStream output) throws IOException {
         pixelStore(true);
-        try {
+        try (var workers = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon()
+                .inheritInheritableThreadLocals(false).name("AFAP texture SHA-", 0).factory())) {
+            var writes = new TextureWrites(output, workers);
+            var out = writes.header;
             for (var entry : new TreeMap<>(textures).entrySet()) {
                 int id = entry.getKey(), target = entry.getValue();
                 if (!glIsTexture(id)) continue;
@@ -385,7 +525,7 @@ public final class GpuSnapshot {
                         int width = glGetTexLevelParameteri(target, level, GL_TEXTURE_WIDTH);
                         if (width == 0) break;
                         int height = target == GL_TEXTURE_1D ? 1 : glGetTexLevelParameteri(target, level, GL_TEXTURE_HEIGHT);
-                        readback(out, target, level, width, height);
+                        readback(writes, target, level, width, height);
                         if (width == 1 && height == 1) break;
                     }
                     out.writeInt(0);
@@ -393,12 +533,14 @@ public final class GpuSnapshot {
                 check("texture " + id);
             }
             out.writeInt(0);
+            writes.finish();
         } finally {
             glPopClientAttrib();
         }
     }
 
-    private static void readback(DataOutputStream out, int target, int level, int width, int height) throws IOException {
+    private static void readback(TextureWrites writes, int target, int level, int width, int height) throws IOException {
+        var out = writes.header;
         int internal = glGetTexLevelParameteri(target, level, GL_TEXTURE_INTERNAL_FORMAT);
         int format = GL_RGBA, type = GL_UNSIGNED_BYTE, stride = 4;
         switch (internal) {
@@ -415,10 +557,10 @@ public final class GpuSnapshot {
         ByteBuffer pixels;
         if (glGetTexLevelParameteri(target, level, GL_TEXTURE_COMPRESSED) != 0) {
             format = 0;
-            pixels = buffer(glGetTexLevelParameteri(target, level, GL_TEXTURE_COMPRESSED_IMAGE_SIZE));
+            pixels = writes.reserve(glGetTexLevelParameteri(target, level, GL_TEXTURE_COMPRESSED_IMAGE_SIZE));
             glGetCompressedTexImage(target, level, pixels);
         } else {
-            pixels = buffer(Math.multiplyExact(Math.multiplyExact(width, height), stride));
+            pixels = writes.reserve(Math.multiplyExact(Math.multiplyExact(width, height), stride));
             glGetTexImage(target, level, format, type, pixels);
         }
         check("readback");
@@ -427,7 +569,7 @@ public final class GpuSnapshot {
         out.writeInt(internal);
         out.writeInt(format);
         out.writeInt(type);
-        out.writeUTF(store.putMedia(TEXTURE, pixels).hash());
+        writes.append(pixels);
     }
 
     private static void loadTextures(DataInputStream in) throws IOException {
@@ -461,30 +603,73 @@ public final class GpuSnapshot {
         finally { glBindTexture(GL_TEXTURE_2D, old); }
     }
 
+    private static boolean completeMipChain(int target, Texture texture) {
+        var levels = texture.levels;
+        // PARAMS[4..6] are BASE_LEVEL, MAX_LEVEL and GENERATE_MIPMAP.
+        if (target != GL_TEXTURE_2D || texture.params[4] != 0 || texture.params[5] < levels.size() - 1
+                || texture.params[6] != GL_TRUE || levels.size() < 2) return false;
+        Level base = levels.getFirst();
+        if (base.width <= 0 || base.height <= 0 || base.internal != GL_RGBA && base.internal != GL_RGBA8
+                || levels.size() != 32 - Integer.numberOfLeadingZeros(Math.max(base.width, base.height))) return false;
+        for (int i = 0; i < levels.size(); i++) {
+            Level mip = levels.get(i);
+            if (mip.internal != base.internal || mip.format != GL_RGBA || mip.type != GL_UNSIGNED_BYTE
+                    || mip.width != Math.max(1, base.width >> i) || mip.height != Math.max(1, base.height >> i)) return false;
+        }
+        return true;
+    }
+
+    private static void upload(int target, int level, Level mip, byte[] bytes) {
+        ByteBuffer data = buffer(bytes.length).put(bytes).flip();
+        if (target == GL_TEXTURE_1D) {
+            if (mip.format == 0) glCompressedTexImage1D(target, level, mip.internal, mip.width, 0, data);
+            else glTexImage1D(target, level, mip.internal, mip.width, 0, mip.format, mip.type, data);
+        } else if (mip.format == 0)
+            glCompressedTexImage2D(target, level, mip.internal, mip.width, mip.height, 0, data);
+        else glTexImage2D(target, level, mip.internal, mip.width, mip.height, 0, mip.format, mip.type, data);
+    }
+
     public static void bind(int target, int id) {
         if (target != GL_TEXTURE_2D && target != GL_TEXTURE_1D || id == 0 || pending.isEmpty()) return;
         Texture texture = pending.get(id);
         if (texture == null) return;
         try { drainErrors(); } catch (IOException e) { AfapAgent.failed(e); return; }
         pixelStore(false);
+        int level = 0;
+        byte[][] prefix = null;
         try {
             for (int i = 0; i < PARAMS.length; i++) glTexParameteri(target, PARAMS[i], texture.params[i]);
             for (int i = 0; i < FLOATS.length; i++)
                 if (FLOATS[i] != 0x84FE || texture.floats[i] >= 1) glTexParameterf(target, FLOATS[i], texture.floats[i]);
-            int level = 0;
             for (Level mip : texture.levels) {
                 byte[] bytes = store.readMedia(new ProfileStore.MediaRef(TEXTURE, mip.hash));
-                ByteBuffer data = buffer(bytes.length).put(bytes).flip();
-                if (target == GL_TEXTURE_1D) {
-                    if (mip.format == 0) glCompressedTexImage1D(target, level, mip.internal, mip.width, 0, data);
-                    else glTexImage1D(target, level, mip.internal, mip.width, 0, mip.format, mip.type, data);
-                } else if (mip.format == 0)
-                    glCompressedTexImage2D(target, level, mip.internal, mip.width, mip.height, 0, data);
-                else glTexImage2D(target, level, mip.internal, mip.width, mip.height, 0, mip.format, mip.type, data);
+                if (level == 0 && completeMipChain(target, texture)) {
+                    glTexParameteri(target, GL_GENERATE_MIPMAP, GL_FALSE);
+                    try { upload(target, level, mip, bytes); }
+                    finally { glTexParameteri(target, GL_GENERATE_MIPMAP, GL_TRUE); }
+                    prefix = new byte[texture.levels.size()][];
+                } else upload(target, level, mip, bytes);
+                if (prefix != null) prefix[level] = bytes;
                 level++;
             }
             check("upload " + id);
         } catch (Exception e) {
+            // A late bind can fail during gameplay. Recreate the automatically generated
+            // tail and overwrite only levels already uploaded before the failure.
+            if (prefix != null) try {
+                // A failed GL call can return normally. Do not retry an undefined level.
+                boolean incomplete = level < prefix.length;
+                for (int i = 0; i < level; i++) {
+                    if (glGetTexLevelParameteri(target, i, GL_TEXTURE_WIDTH) != 0) continue;
+                    prefix[i] = null;
+                    incomplete = true;
+                }
+                if (incomplete && prefix[0] != null)
+                    for (int i = 0; i < level; i++)
+                        if (prefix[i] != null) upload(target, i, texture.levels.get(i), prefix[i]);
+            } catch (Exception recovery) {
+                if (recovery != e) e.addSuppressed(recovery);
+            }
             AfapAgent.failed(new IOException("GL texture upload failed for " + id, e));
         } finally {
             pending.remove(id, texture);

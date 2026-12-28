@@ -78,6 +78,10 @@ public final class AfapAgent {
             boolean published = store.published();
             mode = select(config, published);
             saves = ProfileStore.savesDir(config);
+            if (mode == Mode.RESTORE && !store.matchesNormals(profile.normals())) {
+                inputs.normalsChanged = true;
+                mode = Mode.CAPTURE;
+            }
             if (mode == Mode.RESTORE) {
                 var changes = LunaTracker.changes(saves, store.readBlob("luna"));
                 if (changes.isEmpty()) mode = Mode.CAPTURE;

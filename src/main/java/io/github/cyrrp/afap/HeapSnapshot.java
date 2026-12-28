@@ -410,11 +410,25 @@ public final class HeapSnapshot {
         final List<Integer> customLoaders = new ArrayList<>();
         final ByteArrayOutputStream loaderBytes = new ByteArrayOutputStream();
         final DataOutputStream loaderValues = new DataOutputStream(loaderBytes);
-        final ByteArrayOutputStream mapBytes = new ByteArrayOutputStream();
+        final ByteArrayOutputStream mapBytes = new Body();
         final DataOutputStream maps = new DataOutputStream(mapBytes);
         int scannedLoaders, methodHandles, varHandles;
 
+        // Field and map streams belong only to this synchronous traversal.
+        private static final class Body extends ByteArrayOutputStream {
+            @Override public void write(byte[] data, int offset, int len) {
+                if (len > buf.length - count) {
+                    super.write(data, offset, len);
+                    return;
+                }
+                System.arraycopy(data, offset, buf, count, len);
+                count += len;
+            }
+        }
+
         final Set<Class<?>> frozen;
+        final byte[] chars = new byte[8192];
+        final java.util.function.ToIntFunction<Object> objectId = this::id;
 
         Writer(LoaderRegistry registry, Set<Class<?>> frozen) {
             this.frozen = frozen;
@@ -466,7 +480,7 @@ public final class HeapSnapshot {
             for (Slot slot : roots) slot.write(rootValues, slot.base, this);
 
             // DataOutputStream counts uncompressed bytes, including each chunk's field stream.
-            var body = new ByteArrayOutputStream();
+            var body = new Body();
             var fields = new DataOutputStream(body);
             var offsets = new ArrayList<Integer>();
             drainLoaders();
@@ -541,7 +555,7 @@ public final class HeapSnapshot {
                 Class<?> owner = value instanceof Enum<?> e ? e.getDeclaringClass() : type;
                 boolean raw = frozen.contains(owner) && !(value instanceof ClassLoader)
                         && !(value instanceof Reference<?>) && !(value instanceof ReferenceQueue<?>);
-                if (!raw && SemanticCodecs.write(out, value, registry, this::id, deadline)) return;
+                if (!raw && SemanticCodecs.write(out, value, registry, objectId, deadline, chars)) return;
                 Slot[] slots = layouts.get(type);
                 if (slots == null) {
                     slots = layout(type);

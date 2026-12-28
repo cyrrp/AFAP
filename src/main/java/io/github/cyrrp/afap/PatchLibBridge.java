@@ -40,7 +40,144 @@ import static io.github.cyrrp.afap.PatchLibPlan.*;
 import static org.objectweb.asm.Opcodes.*;
 
 /** Optional PatchLib 1.1.2 integration. Only link Adapter once the system loader can see the agent. */
-public final class PatchLibBridge {
+public final class PatchLibBridge implements ClassFileTransformer {
+    // Make HotSpot retain the initial definition for the future retransformation. Never
+    // substitute bytes from a different agent or class loader. The callback sees the
+    // exact current input after all retransformation-incapable agents.
+    private volatile Map<String, String> initial;
+    private byte[] planHash;
+    private Supplement supplement;
+
+    private void retainInputs() {
+        var sources = new HashMap<String, String>();
+        for (var c : plan.code()) if (!c.skipped()) sources.put(c.name(), c.source());
+        initial = sources;
+        inst.addTransformer(this, true);
+    }
+
+    @Override public byte[] transform(Module module, ClassLoader loader, String name, Class<?> type,
+                                     ProtectionDomain domain, byte[] input) {
+        var sources = initial;
+        if (type != null || sources == null || name == null) return null;
+        String source = sources.get(name);
+        return source != null && source.equals(Entry.location(domain)) ? input.clone() : null;
+    }
+
+    private void closeInput() {
+        if (initial == null) return;
+        initial = null;
+        inst.removeTransformer(this);
+    }
+
+    // One alternative per already recorded host, scoped to the installer's own restore batch.
+    // The full plan digest binds indices to their original names, sources, loaders and site IDs.
+    private static final class Supplement {
+        private static final int MAGIC = 0x504c5201;
+        private final Path file;
+        private final Map<String, Entry> data = new HashMap<>();
+        private Thread owner = Thread.currentThread();
+        private boolean changed;
+
+        private Supplement(Path file) { this.file = file; }
+
+        private static Supplement open(PatchLibBridge b) {
+            try {
+                if (!Adapter.sameSites(b.plan)) {
+                    AfapAgent.log("PatchLib supplement disabled, changed sites");
+                    return null;
+                }
+                var result = new Supplement(b.store.patchLibReplay());
+                try {
+                    result.read(b);
+                } catch (NoSuchFileException absent) {
+                    // The first restore primes the supplement.
+                } catch (IOException | RuntimeException bad) {
+                    result.data.clear();
+                    AfapAgent.log("PatchLib supplement ignored " + bad);
+                }
+                return result;
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                AfapAgent.log("PatchLib supplement disabled " + error);
+                return null;
+            }
+        }
+
+        private void read(PatchLibBridge b) throws IOException {
+            var sha = ProfileStore.sha256();
+            try (var source = new DigestInputStream(new BufferedInputStream(Files.newInputStream(file)), sha);
+                 var in = new DataInputStream(source)) {
+                if (in.readInt() != MAGIC || !in.readUTF().equals(b.fingerprint)
+                        || !Arrays.equals(in.readNBytes(32), b.planHash)) throw new IOException("Wrong plan");
+                var code = b.plan.code();
+                int count = in.readInt(), last = -1;
+                if (count < 1 || count > code.size()) throw new IOException("Invalid entry count");
+                long left = Files.size(file);
+                for (int i = 0; i < count; i++) {
+                    int id = in.readInt();
+                    if (id <= last || id >= code.size() || code.get(id).skipped()) throw new IOException("Invalid host");
+                    last = id;
+                    String name = code.get(id).name();
+                    var known = b.entries.get(name);
+                    byte[] hash = in.readNBytes(32);
+                    int length = in.readInt();
+                    if (length <= 0 || (left -= length) < 0 || Arrays.equals(hash, known.hash))
+                        throw new IOException("Invalid variant");
+                    byte[] bytes = new byte[length];
+                    in.readFully(bytes);
+                    if (!name.equals(new ClassReader(bytes).getClassName())) throw new IOException("Wrong class name");
+                    data.put(name, new Entry(known.loader, known.source, hash, bytes));
+                }
+                source.on(false);
+                if (!MessageDigest.isEqual(sha.digest(), in.readNBytes(32)) || in.read() != -1)
+                    throw new IOException("Bad supplement checksum");
+            }
+        }
+
+        private void finish(PatchLibBridge b) {
+            try {
+                if (changed) {
+                    if (!Adapter.sameSites(b.plan)) {
+                        AfapAgent.log("PatchLib supplement write skipped, changed sites");
+                        return;
+                    }
+                    var temp = Files.createTempFile(file.getParent(), ".replay-", ".tmp");
+                    try {
+                        write(b, temp);
+                        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    } finally {
+                        Files.deleteIfExists(temp);
+                    }
+                }
+            } catch (IOException | ReflectiveOperationException | RuntimeException error) {
+                AfapAgent.log("PatchLib supplement write skipped " + error);
+            }
+        }
+
+        private void write(PatchLibBridge b, Path temp) throws IOException {
+            var sha = ProfileStore.sha256();
+            try (var sink = new DigestOutputStream(new BufferedOutputStream(Files.newOutputStream(temp)), sha);
+                 var out = new DataOutputStream(sink)) {
+                out.writeInt(MAGIC);
+                out.writeUTF(b.fingerprint);
+                out.write(b.planHash);
+                out.writeInt(data.size());
+                int id = 0;
+                for (var c : b.plan.code()) {
+                    var item = data.get(c.name());
+                    if (item != null) {
+                        out.writeInt(id);
+                        out.write(item.hash);
+                        out.writeInt(item.bytes.length);
+                        out.write(item.bytes);
+                    }
+                    id++;
+                }
+                sink.on(false);
+                out.write(sha.digest());
+            }
+        }
+    }
+
     private static final String AGENT = "patchlib.agent.AgentMain";
     private static final String INSTALLER = "patchlib/agent/patch/PatchInstaller";
     private static final String INDEX = "patchlib/agent/matchers/SubtypeIndex";
@@ -116,7 +253,8 @@ public final class PatchLibBridge {
         try {
             if (bridge.replay) {
                 byte[] bytes = store.readBlob("patchlib");
-                if (!MessageDigest.isEqual(ProfileStore.sha256().digest(bytes), store.readBlob("patchlib-sha256")))
+                bridge.planHash = ProfileStore.sha256().digest(bytes);
+                if (!MessageDigest.isEqual(bridge.planHash, store.readBlob("patchlib-sha256")))
                     throw new IOException("Plan checksum mismatch");
                 if (!attached) {
                     try (var jar = new JarFile(bridge.agent.toFile())) {
@@ -126,6 +264,7 @@ public final class PatchLibBridge {
                 bridge.checkAgent();
                 bridge.plan = PatchLibPlan.decode(bytes, profile.fingerprint());
                 Adapter.attach(inst);
+                bridge.retainInputs();
             } else if (attached) {
                 bridge.checkAgent();
             }
@@ -278,10 +417,16 @@ public final class PatchLibBridge {
         b.modLoader = registry.loader(plan.modLoader());
         for (var c : plan.code())
             b.entries.put(c.name(), new Entry(registry.loader(c.loader()), c.source(), c.inputHash(), c.output()));
-        Adapter.restore(b);
-        b.check();
-        b.report(plan);
-        b.plan = null;
+        try {
+            Adapter.restore(b);
+            b.check();
+            b.report(plan);
+            if (b.supplement != null) b.supplement.finish(b);
+        } finally {
+            b.supplement = null;
+            b.planHash = null;
+            b.plan = null;
+        }
         AfapAgent.log("PatchLib discoveryCache=HIT tests=passed restoreMs=" + (System.nanoTime() - start) / 1e6);
     }
 
@@ -315,6 +460,8 @@ public final class PatchLibBridge {
         var b = active;
         active = null;
         if (b != null) {
+            b.closeInput();
+            b.supplement = null;
             b.recording = false;
             b.entries.clear();
             if (b.installed) Adapter.clear();
@@ -450,11 +597,21 @@ public final class PatchLibBridge {
                     throw new IOException("PatchLib skipped host mismatch");
                 return null;
             }
-            if (known != null && known.loader == loader && known.source.equals(Entry.location(domain))
-                    && Arrays.equals(known.hash, ProfileStore.sha256().digest(input))) {
-                hits.incrementAndGet();
-                known.applied = true;
-                return known.bytes.clone();
+            var extra = supplement;
+            byte[] hash = null;
+            if (known != null && known.loader == loader && known.source.equals(Entry.location(domain))) {
+                hash = ProfileStore.sha256().digest(input);
+                Entry chosen = known;
+                if (!Arrays.equals(known.hash, hash)) {
+                    chosen = type != null && extra != null && extra.owner == Thread.currentThread()
+                            ? extra.data.get(name) : null;
+                    if (chosen != null && !Arrays.equals(chosen.hash, hash)) chosen = null;
+                }
+                if (chosen != null) {
+                    hits.incrementAndGet();
+                    known.applied = true;
+                    return chosen.bytes.clone();
+                }
             }
             byte[] output = original.transform(module, loader, name, type, domain, input);
             if (failedClasses.contains(name)) return known == null ? null : new byte[]{0};
@@ -463,6 +620,10 @@ public final class PatchLibBridge {
                 if (known != null && known.loader != loader)
                     throw new IOException("PatchLib site collision between loaders");
                 if (known != null) known.applied = true;
+                if (type != null && hash != null && extra != null && extra.owner == Thread.currentThread()) {
+                    extra.data.put(name, new Entry(loader, known.source, hash, output.clone()));
+                    extra.changed = true;
+                }
             } else if (known != null && known.loader == loader) {
                 throw new IOException("Missing mandatory PatchLib transformation");
             }
@@ -598,8 +759,14 @@ public final class PatchLibBridge {
             }
             var original = (ResettableClassFileTransformer) builder.makeRaw();
             inst.addTransformer(new Recorder(original), true);
+            b.closeInput();
             b.installed = true;
-            retransform(b);
+            b.supplement = Supplement.open(b);
+            try {
+                retransform(b);
+            } finally {
+                if (b.supplement != null) b.supplement.owner = null;
+            }
             return original;
         }
 
@@ -762,6 +929,13 @@ public final class PatchLibBridge {
         private static void register(String[] member, List<InstallationData> items) {
             PatchedClassRegistry.register(member[0], member[1], items);
             PatchSiteRegistry.addSite(items, member[0], member[1], member[2]);
+        }
+
+        private static boolean sameSites(PatchLibPlan plan) throws ReflectiveOperationException {
+            return Arrays.equals(keys(AdvicePatchRegistry.class, "ADVICE_PATCH_SITE_IDS"),
+                    plan.advice().stream().map(Advice::key).toArray(String[]::new))
+                    && Arrays.equals(keys(RedirectPatchRegistry.class, "REDIRECT_PATCH_SITE_IDS"),
+                    plan.redirects().stream().map(Redirect::key).toArray(String[]::new));
         }
 
         private static void restoreSites(PatchLibBridge b) throws ReflectiveOperationException {

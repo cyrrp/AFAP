@@ -1,6 +1,5 @@
 package io.github.cyrrp.afap;
 
-import org.json.JSONObject;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
@@ -49,6 +48,7 @@ public final class AfapCoreTest {
             malformedJars(config);
             ddsCache(config);
             profiles(config);
+            flatLayout(fixture(Files.createDirectory(dir.resolve("flat"))));
             profileInputs(fixture(Files.createDirectory(dir.resolve("profile-inputs"))));
             diagnostics(fixture(Files.createDirectory(dir.resolve("diagnostics"))));
             mediaBatches(config);
@@ -173,6 +173,43 @@ public final class AfapCoreTest {
             System.clearProperty(key);
         }
         System.out.println("PASS DDSCache creation, edits, mtime and removal under custom mods path");
+    }
+
+    private static void flatLayout(AfapConfig cfg) throws Exception {
+        Path game = cfg.gameDir(), nested = game.resolve("starsector-core");
+        try (var files = Files.list(nested)) {
+            for (var file : files.toList()) Files.move(file, game.resolve(file.getFileName()));
+        }
+        Files.delete(nested);
+        Files.createFile(game.resolve("starfarer.api.jar"));
+        String paths = "com.fs.starfarer.settings.paths.";
+        System.setProperty(paths + "mods", "./mods");
+        System.setProperty(paths + "saves", "./saves");
+        try {
+            assert ProfileStore.savesDir(cfg).equals(game.resolve("saves"));
+            String initial = ProfileStore.fingerprint(cfg, FLAGS);
+            var scripts = ProfileStore.scriptKey(cfg);
+            for (String folder : List.of("mods/Disabled", "saves", "screenshots", "prefs")) {
+                Files.writeString(Files.createDirectories(game.resolve(folder)).resolve("ignored.java"), "A");
+            }
+            assert initial.equals(ProfileStore.fingerprint(cfg, FLAGS));
+            assert scripts.equals(ProfileStore.scriptKey(cfg));
+            for (String folder : List.of("data/scripts", "graphics", "sounds", "native/linux", "mods/Demo Mod")) {
+                Path file = Files.createDirectories(game.resolve(folder)).resolve("included.java");
+                Files.writeString(file, "A");
+                assert !initial.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
+                assert !scripts.equals(ProfileStore.scriptKey(cfg)) : file;
+                Files.delete(file);
+            }
+            assert initial.equals(ProfileStore.fingerprint(cfg, FLAGS));
+            Files.writeString(game.resolve("fr.jar"), "new");
+            assert !initial.equals(ProfileStore.fingerprint(cfg, FLAGS));
+            assert !scripts.equals(ProfileStore.scriptKey(cfg));
+        } finally {
+            System.clearProperty(paths + "mods");
+            System.clearProperty(paths + "saves");
+        }
+        System.out.println("PASS flat Linux game paths, assets, scripts and exclusions");
     }
 
     private static void profileInputs(AfapConfig cfg) throws Exception {
@@ -476,6 +513,27 @@ public final class AfapCoreTest {
             WarmCapture.finish();
             expectMiss(path, null, false);
         }
+        Path index = profile.normals().resolve("prepatcher-normal-content.bin");
+        try (var store = new ProfileStore(config, "switch-normal-set")) {
+            store.writeBlob("test", new byte[]{1});
+            store.publish();
+            assert store.matchesNormals(null) && store.matchesNormals(profile.normals());
+            Files.write(index, new byte[]{1, 2, 3});
+            var modified = Files.getLastModifiedTime(index);
+            assert !store.matchesNormals(profile.normals());
+            store.writeBlob("test", new byte[]{2});
+            store.captureNormals(profile.normals());
+            store.publish();
+            assert store.matchesNormals(profile.normals());
+            Files.write(index, new byte[]{3, 2, 1});
+            Files.setLastModifiedTime(index, modified);
+            assert !store.matchesNormals(profile.normals());
+            Files.write(index, new byte[]{1, 2, 3});
+            assert store.matchesNormals(profile.normals());
+            Files.delete(index);
+            assert !store.matchesNormals(profile.normals());
+        }
+        System.out.println("PASS published normal index and profile switching");
         System.out.println("PASS generated caches, normal lookups and mod filters");
     }
 
@@ -715,7 +773,7 @@ public final class AfapCoreTest {
         public ByteBuffer buffer;
     }
 
-    private static int decodes, reads;
+    private static int decodes;
 
     public Sound decode(InputStream stream) throws Exception {
         decodes++;
@@ -725,43 +783,6 @@ public final class AfapCoreTest {
         sound.freq = 44100;
         sound.buffer = ByteBuffer.wrap(stream.readAllBytes());
         return sound;
-    }
-
-    private static String read(String path) {
-        reads++;
-        if (path.equals("missing")) throw new RuntimeException("Resource [missing] not found in game and mod resources.");
-        if (path.equals("transient")) throw new RuntimeException("busy");
-        return "{\"value\":1}";
-    }
-
-    private static void json() throws Throwable {
-        var handle = MethodHandles.lookup().findStatic(AfapCoreTest.class, "read",
-                MethodType.methodType(String.class, String.class));
-        for (int i = 0; i < 2; i++) {
-            WarmCapture.select("data", "demo", true);
-            String raw = WarmCapture.source("data", handle);
-            var parsed = new JSONObject(raw);
-            assert parsed.getInt("value") == 1;
-            parsed.put("value", 999);
-        }
-        assert reads == 1;
-        WarmCapture.select("data", "other", true);
-        WarmCapture.source("data", handle);
-        assert reads == 2;
-        for (String path : List.of("missing", "missing", "transient", "transient")) {
-            WarmCapture.select(path, "demo", true);
-            try {
-                WarmCapture.source(path, handle);
-                throw new AssertionError("Expected failed lookup");
-            } catch (RuntimeException expected) {
-                assert expected.getMessage().contains(path.equals("missing") ? "not found" : "busy");
-            }
-        }
-        assert reads == 5;
-        WarmCapture.finish();
-        WarmCapture.select("data", "demo", true);
-        WarmCapture.source("data", handle);
-        assert reads == 6;
     }
 
     private static InputStream png(String mode) throws IOException {
@@ -789,9 +810,13 @@ public final class AfapCoreTest {
             var texture = new Texture();
             Thread.sleep(5);
             WarmCapture.analyzed(texture, input);
+            // A decode reference alone cannot supply the pixels.
+            assert WarmCapture.hit(png("normal")) == null;
+            store.putMedia(TEXTURE, texture.buffer);
             texture.buffer.putLong(0, 0);
             WarmCapture.ogg(decoder, new ByteArrayInputStream(code), load, "channels");
-            json();
+            store.putMedia(AUDIO, code);
+            WarmCapture.finish();
             store.writeBlob("test", code);
             store.publish();
         }
@@ -835,7 +860,7 @@ public final class AfapCoreTest {
             assert decodes == 2;
             WarmCapture.finish();
         }
-        System.out.println("PASS cross-profile PNG/OGG, Janino, corrupt fallback, JSON isolation and negative hits");
+        System.out.println("PASS cross-profile PNG/OGG, Janino, missing media and corrupt fallback");
     }
 
     private static IntUnaryOperator plus(int n) { return value -> value + n; }

@@ -39,7 +39,7 @@ final class SemanticCodecs {
     private SemanticCodecs() {}
 
     static boolean write(DataOutputStream out, Object value, LoaderRegistry registry, ToIntFunction<Object> id,
-                         long deadline)
+                         long deadline, byte[] chars)
             throws IOException, ReflectiveOperationException {
         switch (value) {
             // JUL's manager, handler streams and LoggerWeakRef instances belong to this JVM.
@@ -59,7 +59,16 @@ final class SemanticCodecs {
             case String s -> {
                 out.writeInt(STRING);
                 out.writeInt(s.length());
-                out.writeChars(s);
+                // Like writeChars, preserve every UTF-16 code unit, including unpaired surrogates.
+                for (int i = 0; i < s.length();) {
+                    int n = Math.min(chars.length / 2, s.length() - i);
+                    for (int j = 0; j < 2 * n;) {
+                        char c = s.charAt(i++);
+                        chars[j++] = (byte) (c >>> 8);
+                        chars[j++] = (byte) c;
+                    }
+                    out.write(chars, 0, 2 * n);
+                }
             }
             case Boolean b -> {
                 out.writeInt(BOOLEAN);
@@ -574,7 +583,11 @@ final class SemanticCodecs {
     };
 
     private static Field singleton(Object value) throws IOException {
-        for (Field field : CONSTANTS.get(value.getClass())) if (constant(field) == value) return field;
+        var fields = CONSTANTS.get(value.getClass());
+        for (int i = 0; i < fields.size(); i++) {
+            Field field = fields.get(i);
+            if (constant(field) == value) return field;
+        }
         return null;
     }
 
