@@ -608,8 +608,7 @@ public final class ProfileStore implements AutoCloseable {
         Path enabledFile = mods.resolve("enabled_mods.json");
         Path cache = config.cacheDir();
         var scans = new ArrayList<ForkJoinTask<byte[]>>();
-        scans.add(core.equals(config.gameDir())
-                ? scan(core, 3, cache, null, core, true) : scan(core, 3, cache));
+        scans.add(scan(core, 3, cache, null, core, config.gameDir()));
         Path miko = config.gameDir().resolve("mikohime");
         if (Files.isDirectory(miko)) scans.add(scan(miko, 1, cache));
         Path dds = mods.resolve("DDSCache");
@@ -629,11 +628,10 @@ public final class ProfileStore implements AutoCloseable {
         if (active.graphicsLib() != null) inputs.add(digest, "GraphicsLib", "GraphicsLib live normals v1");
         inputs.add(digest, "DDSCache", hasDds ? "DDSCache" : "no DDSCache");
         inputs.add(digest, "Java version", Runtime.version().toString());
-        if (active.patchLib() != null) {
-            inputs.add(digest, "Java vendor", System.getProperty("java.vendor"));
-            inputs.add(digest, "classpath", System.getProperty("java.class.path"));
-            PatchLibBridge.fingerprint(active.patchLib(), digest);
-        }
+        if (active.patchLib() != null) inputs.add(digest, "Java vendor", System.getProperty("java.vendor"));
+        // VM.getRuntimeArguments() omits -cp. Track the resolved classpath even without PatchLib.
+        inputs.add(digest, "classpath", System.getProperty("java.class.path"));
+        if (active.patchLib() != null) PatchLibBridge.fingerprint(active.patchLib(), digest);
         inputs.add(digest, "game directory", config.gameDir().toString());
         if (flags == null) flags = List.of(VM.getRuntimeArguments());
         for (String flag : flags) {
@@ -652,6 +650,19 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     private static boolean ignoredFlag(String flag) {
+        if (flag.startsWith("-XX:")) {
+            int value = flag.indexOf('=');
+            return switch (value < 0 ? flag : flag.substring(0, value)) {
+                case "-XX:StartFlightRecording", "-XX:FlightRecorderOptions", "-XX:+FlightRecorder", "-XX:-FlightRecorder",
+                     "-XX:+UnlockDiagnosticVMOptions", "-XX:-UnlockDiagnosticVMOptions",
+                     "-XX:+DebugNonSafepoints", "-XX:-DebugNonSafepoints",
+                     "-XX:+PreserveFramePointer", "-XX:-PreserveFramePointer",
+                     "-XX:+HeapDumpOnOutOfMemoryError", "-XX:-HeapDumpOnOutOfMemoryError",
+                     "-XX:+CreateCoredumpOnCrash", "-XX:-CreateCoredumpOnCrash",
+                     "-XX:HeapDumpPath", "-XX:HeapDumpGzipLevel", "-XX:ErrorFile" -> true;
+                default -> false;
+            };
+        }
         return flag.startsWith("-Xms") || flag.startsWith("-Xmx") || flag.startsWith("-Xss")
                 || flag.startsWith("-Xlog:") || flag.startsWith("-Dafap.")
                 || flag.startsWith("-Djdk.xml.") || flag.startsWith("-Djava.xml.")
@@ -744,11 +755,15 @@ public final class ProfileStore implements AutoCloseable {
         return new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
     }
 
+    private static final Set<String> PROJECT_DIRS = Set.of(".idea", ".vscode", ".vs", ".fleet", ".settings");
+
     private static boolean skipDirectory(Path root, Path dir, Path cache) {
         if (dir.equals(cache)) return true;
         if (dir.equals(root)) return false;
         String name = dir.getFileName().toString();
-        return name.equals(".git") || name.equals(".build") || name.equalsIgnoreCase("cache")
+        return name.equals(".git") || name.equals(".build")
+                || name.startsWith(".") && PROJECT_DIRS.contains(name.toLowerCase(Locale.ROOT))
+                || name.equalsIgnoreCase("cache")
                 && dir.getParent().getFileName().toString().toLowerCase(Locale.ROOT).contains("graphicslib");
     }
 
@@ -788,9 +803,20 @@ public final class ProfileStore implements AutoCloseable {
     private static final Pattern LOG_SUFFIX = Pattern.compile(
             "(?:[._-][0-9]+)*(?:\\.(?:gz|zip|bz2|xz|zst|lz4|lck|lock))?");
     private static final Set<String> TEXT_LOGS = Set.of("log.txt", "debuglog.txt", "crashlog.txt", "gpu_log.txt");
+    private static final Set<String> LAUNCH_FILES = Set.of("vmparams", "fr.vmparams", "fr.linux.vmparams", "miko_simple.txt");
+    private static final Pattern CORE_DUMP = Pattern.compile("core(?:\\.[0-9]+)?");
 
-    private static boolean ignoredFile(Path file, Path base) {
+    private static boolean ignoredFile(Path file, Path base, boolean coreRoot) {
         String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
+        // The JVM has already expanded the launch files. A mod may use the same names for data.
+        if (coreRoot && (LAUNCH_FILES.contains(name) || name.startsWith("core") && CORE_DUMP.matcher(name).matches()))
+            return true;
+        if (name.endsWith(".jfr") || name.endsWith(".jfr.gz") || name.endsWith(".jfr.part") || name.endsWith(".jfc")
+                || name.endsWith(".hprof") || name.endsWith(".hprof.gz") || name.endsWith(".mdmp")
+                || name.startsWith("hs_err_pid") && name.endsWith(".dmp")
+                || name.equals(".project") || name.equals(".classpath") || name.endsWith(".iml")
+                || name.endsWith(".ipr") || name.endsWith(".iws") || name.endsWith(".code-workspace"))
+            return true;
         if (name.endsWith(".bak") || name.endsWith(".old") || name.endsWith(".tmp")
                 || name.endsWith(".swp") || name.endsWith("~") || name.contains(".afap-")
                 || name.equals("thumbs.db") || name.equals("desktop.ini") || name.equals(".ds_store"))
@@ -803,19 +829,19 @@ public final class ProfileStore implements AutoCloseable {
     }
 
     private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated) {
-        return scan(root, depth, skip, generated, root, false);
+        return scan(root, depth, skip, generated, root, null);
     }
 
-    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated, Path base, boolean flat) {
+    private static ForkJoinTask<byte[]> scan(Path root, int depth, Path skip, Path generated, Path base, Path game) {
         return ForkJoinTask.adapt(() -> {
-            try { return metadata(root, depth, skip, generated, base, flat); }
+            try { return metadata(root, depth, skip, generated, base, game); }
             catch (IOException e) { throw new UncheckedIOException(e); }
         }).fork();
     }
 
     private record FileStamp(String name, long size, long modified) {}
 
-    private static byte[] metadata(Path root, int depth, Path skip, Path generated, Path base, boolean flat) throws IOException {
+    private static byte[] metadata(Path root, int depth, Path skip, Path generated, Path base, Path game) throws IOException {
         var files = new ArrayList<FileStamp>();
         var children = new TreeMap<String, ForkJoinTask<byte[]>>();
         int prefix = root.toString().length() + 1;
@@ -825,13 +851,13 @@ public final class ProfileStore implements AutoCloseable {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(generated) || skipDirectory(root, dir, skip)) return FileVisitResult.SKIP_SUBTREE;
                 if (depth == 0 || root.equals(dir)) return FileVisitResult.CONTINUE;
-                if (flat && !coreFolder(dir)) return FileVisitResult.SKIP_SUBTREE;
-                children.put(dir.getFileName().toString(), scan(dir, depth - 1, skip, generated, base, false));
+                if (root.equals(game) && !coreFolder(dir)) return FileVisitResult.SKIP_SUBTREE;
+                children.put(dir.getFileName().toString(), scan(dir, depth - 1, skip, generated, base, null));
                 return FileVisitResult.SKIP_SUBTREE;
             }
 
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                if (!file.equals(generated) && !ignoredFile(file, base)) {
+                if (!file.equals(generated) && !ignoredFile(file, base, game != null)) {
                     files.add(new FileStamp(file.toString().substring(prefix), attrs.size(),
                             attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS)));
                 }
@@ -839,7 +865,7 @@ public final class ProfileStore implements AutoCloseable {
             }
 
             @Override public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
-                if (error instanceof NoSuchFileException && ignoredFile(file, base)) return FileVisitResult.CONTINUE;
+                if (error instanceof NoSuchFileException && ignoredFile(file, base, game != null)) return FileVisitResult.CONTINUE;
                 throw error;
             }
         });

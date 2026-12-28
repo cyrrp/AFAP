@@ -48,6 +48,7 @@ public final class AfapCoreTest {
             malformedJars(config);
             ddsCache(config);
             profiles(config);
+            profiling(fixture(Files.createDirectory(dir.resolve("profiling"))));
             flatLayout(fixture(Files.createDirectory(dir.resolve("flat"))));
             profileInputs(fixture(Files.createDirectory(dir.resolve("profile-inputs"))));
             diagnostics(fixture(Files.createDirectory(dir.resolve("diagnostics"))));
@@ -175,6 +176,36 @@ public final class AfapCoreTest {
         System.out.println("PASS DDSCache creation, edits, mtime and removal under custom mods path");
     }
 
+    private static void profiling(AfapConfig cfg) throws Exception {
+        String normal = ProfileStore.fingerprint(cfg, FLAGS);
+        Path core = cfg.gameDir().resolve("starsector-core");
+        for (String file : List.of("fr.vmparams", "fr.linux.vmparams", "vmparams", "Miko_Simple.txt", "core", "core.1234"))
+            Files.writeString(core.resolve(file), "-XX:StartFlightRecording=filename=one.jfr");
+        var flags = new ArrayList<>(FLAGS);
+        flags.addAll(List.of("-XX:StartFlightRecording", "-XX:FlightRecorderOptions=stackdepth=128",
+                "-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints", "-XX:+PreserveFramePointer",
+                "-XX:+HeapDumpOnOutOfMemoryError", "-XX:HeapDumpPath=./dump.hprof", "-XX:ErrorFile=hs_err_pid%p.log"));
+        assert normal.equals(ProfileStore.fingerprint(cfg, flags));
+        flags.set(FLAGS.size(), "-XX:StartFlightRecording=settings=profile,filename=two.jfr,dumponexit=true");
+        Files.writeString(core.resolve("hotspot-pid-6232-id-1-2026_12_28_13_18_31.jfr"), "output");
+        assert normal.equals(ProfileStore.fingerprint(cfg, flags));
+        assert normal.equals(ProfileStore.fingerprint(cfg, FLAGS));
+        for (String input : List.of("-XX:StartFlightRecordingOther=1", "-XX:+UseG1GC", "-Dexample=test.jfr",
+                "-javaagent:profiler.jar", "-agentpath:profiler.so", "-agentlib:jdwp=transport=dt_socket")) {
+            flags.add(input);
+            assert !normal.equals(ProfileStore.fingerprint(cfg, flags)) : input;
+            flags.removeLast();
+        }
+        String cp = System.getProperty("java.class.path");
+        try {
+            System.setProperty("java.class.path", cp + File.pathSeparator + "extra.jar");
+            assert !normal.equals(ProfileStore.fingerprint(cfg, FLAGS));
+        } finally {
+            System.setProperty("java.class.path", cp);
+        }
+        System.out.println("PASS JFR on/off, launch files, classpath and agents");
+    }
+
     private static void flatLayout(AfapConfig cfg) throws Exception {
         Path game = cfg.gameDir(), nested = game.resolve("starsector-core");
         try (var files = Files.list(nested)) {
@@ -189,6 +220,8 @@ public final class AfapCoreTest {
             assert ProfileStore.savesDir(cfg).equals(game.resolve("saves"));
             String initial = ProfileStore.fingerprint(cfg, FLAGS);
             var scripts = ProfileStore.scriptKey(cfg);
+            Files.writeString(game.resolve("Miko_Simple.txt"), "-XX:StartFlightRecording");
+            Files.writeString(game.resolve("session.jfr"), "output");
             for (String folder : List.of("mods/Disabled", "saves", "screenshots", "prefs")) {
                 Files.writeString(Files.createDirectories(game.resolve(folder)).resolve("ignored.java"), "A");
             }
@@ -220,7 +253,11 @@ public final class AfapCoreTest {
             for (String name : List.of("session.LOG", "miko.log.1", "miko.LOG.2.GZ", "events.log.2026-12-25.zip",
                     "debug.log-2026-12-25", "debug.log.lck", "debug.log.2.lock", "debug.log.xz", "starsector.log.3",
                     "afap.log.1", "Log.txt", "logs/DebugLog.txt", "bin/GPU_log.txt", "editor.swp", "settings.json~",
-                    "logs/2026/12/25/a.log", "logs/empty/.DS_Store", "nested/subdir/file.tmp")) {
+                    "logs/2026/12/25/a.log", "logs/empty/.DS_Store", "nested/subdir/file.tmp",
+                    "profile.JFR", "trace.jfr.gz", "trace.jfr.part", "profile.jfc", "java_pid321.hprof",
+                    "dump.hprof.gz", "hs_err_pid321.mdmp", "hs_err_pid543.dmp", ".idea/workspace.xml",
+                    ".vscode/settings.json", ".settings/org.eclipse.jdt.core.prefs", ".project", ".classpath",
+                    "mod.iml", "project.iws", "mod.ipr", "project.code-workspace")) {
                 Path file = root.resolve(name);
                 Files.createDirectories(file.getParent());
                 Files.writeString(file, "begin");
@@ -231,7 +268,12 @@ public final class AfapCoreTest {
                 assert original.equals(ProfileStore.fingerprint(cfg, FLAGS)) : file;
             }
         }
+        var scripts = ProfileStore.scriptKey(cfg);
+        Files.writeString(mod.resolve(".idea/temp.java"), "not a script");
+        assert scripts.equals(ProfileStore.scriptKey(cfg));
         for (String path : List.of("logs/settings.json", "logs/a.log.jar", "data/log.txt", "starsector.log.json",
+                "test.jfr.json", "data/ship.hprof.csv", ".idea-data/mod_info.json", "settings.json",
+                "vmparams", "fr.vmparams", "fr.linux.vmparams", "Miko_Simple.txt", "core", "core.123", "data/.vscode.json",
                 "logs/2026/12/25/settings.csv", "logging/full.properties", "asset.zip", "mod.log.1.json")) {
             Path file = mod.resolve(path);
             Files.createDirectories(file.getParent());
@@ -300,6 +342,7 @@ public final class AfapCoreTest {
             assert hit.prepare(key, false, true) == null && buffer.size() == 0;
             Files.writeString(mod.resolve("asset.txt"), "ABC");
             Files.delete(game.resolve("starsector-core/vmparams"));
+            Files.delete(game.resolve("starsector-core/fr.jar"));
             Files.writeString(Files.createDirectories(mod.resolve("logs/day")).resolve("settings.json"), "new");
             var next = new ProfileDiagnostics(cfg);
             String changed = ProfileStore.profile(cfg, List.of("-Dsecret=privateValue"), next).fingerprint();
@@ -309,7 +352,7 @@ public final class AfapCoreTest {
             }
             String text = buffer.toString(java.nio.charset.StandardCharsets.UTF_8).replace('\\', '/');
             assert text.contains("Modified mods/Demo Mod/asset.txt size=1->3 mtimeNs=") : text;
-            assert text.contains("Removed starsector-core/vmparams") : text;
+            assert text.contains("Removed starsector-core/fr.jar") && !text.contains("vmparams") : text;
             assert text.contains("Added mods/Demo Mod/logs/day/settings.json") : text;
             assert text.contains("JVM arguments") && !text.contains("privateValue") : text;
             assert Arrays.equals(good, Files.readAllBytes(baseline));

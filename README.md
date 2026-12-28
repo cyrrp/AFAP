@@ -6,7 +6,7 @@ Designed to work alongside [StarsectorPrepatcher](https://github.com/cyrrp/Stars
 
 ## Requirements
 
-- Windows x64 or Linux x86_64. Download the matching archive for AFAP 0.5.0.
+- Windows x64 or Linux x86_64. Download the matching archive for AFAP 0.5.1.
 - **Java 27 or 28 x64** — recommended to install via [Mikohime's Unofficial Java 28 Configurator](https://github.com/GaiusCassiusL/Starsector_Mikohime-Unofficial-Java28-Configurator/)
 - Modern **Faster Rendering** (loaded as a Java agent)
 
@@ -66,7 +66,11 @@ The first launch loads normally. AFAP finishes saving the cache in the backgroun
 
 ## Recovery and cache invalidation
 
-**Upgrading to 0.5.0** requires one new capture per setup. Leave the cache in place. The v11 snapshot format keeps track of graphics buffers that Faster Rendering has handed out but the game has yet to use. It also avoids regenerating mipmaps when restoring a complete, compatible texture.
+**Upgrading to 0.5.1** can trigger one fresh capture as the set of checked files and arguments has changed. Leave the cache in place.
+
+Java Flight Recorder (JFR) can record a normal launch or a restore. Starting or stopping a recording, changing its output path, and writing `.jfr` files all share the same snapshot. To profile full initialization, use `-Dafap.forceRebuild=true` for one run and remove it afterwards.
+
+AFAP checks the effective JVM flags, agent order and classpath. It ignores the timestamps of `vmparams`, `fr.vmparams`, `fr.linux.vmparams` and `Miko_Simple.txt` at the core root. JFR settings, JVM heap and crash dumps, and IDE project metadata (including `.idea`, `.vscode` and `.settings`) are excluded. Keep mod assets out of these directories. Additional Java agents and native profilers can affect game code and still count toward the profile.
 
 Changes to the mod list, load order, Java version or relevant JVM flags trigger a rebuild. AFAP checks ordinary game and mod files by path, size and modification time. If you replace a file and preserve both its size and timestamp, AFAP can miss the edit. Set `forceRebuild=true` for one launch and switch it back to `false` after the log shows `published`.
 

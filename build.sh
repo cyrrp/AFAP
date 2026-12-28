@@ -39,7 +39,7 @@ target="build/$platform/agent/AFAPAgent.jar"
 mkdir -p "$(dirname "$target")"
 jar --create --file "$target" --manifest "$work/manifest.mf" --date=2026-01-01T00:00:00Z -C "$out" .
 sha256sum "$target"
-# Optionally produce a platform ZIP, e.g. AFAP_ARCHIVE=build/AFAP-0.5.0-Linux.zip.
+# Optionally produce a platform ZIP, e.g. AFAP_ARCHIVE=build/AFAP-0.5.1-Linux.zip.
 if [[ -n ${AFAP_ARCHIVE:-} ]]; then
     python3 - "$platform" "$target" "$AFAP_ARCHIVE" <<'PY'
 from pathlib import Path
